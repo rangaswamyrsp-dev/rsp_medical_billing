@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { supabase } from "@/lib/supabase";
+import { ensureShopSupabaseSession } from "@/lib/shop-auth-supabase";
 import type { Medicine } from "@/data/medicines";
 
 type DbMedicineRow = {
@@ -126,13 +127,47 @@ function medicineToRow(tenantId: string, m: Medicine): Record<string, any> {
 
 // ── READ ──────────────────────────────────────────────────────────────────────
 
-export async function sb_fetchMedicines(tenantId: string): Promise<{ medicines: Medicine[]; error: string | null }> {
-  if (!tenantId) return { medicines: [], error: "Tenant ID required" };
+export async function sb_searchMedicines(
+  tenantId: string,
+  searchQuery: string,
+): Promise<{ medicines: Medicine[]; error: string | null }> {
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { medicines: [], error: "Tenant ID required" };
+  const clean = searchQuery.trim();
+  if (!clean) return { medicines: [], error: null };
+
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { medicines: [], error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
 
   const { data, error } = await supabase
     .from("medicines")
     .select("*")
-    .eq("tenant_id", tenantId)
+    .eq("tenant_id", cleanTenantId)
+    .or(`name.ilike.%${clean}%,generic.ilike.%${clean}%,company.ilike.%${clean}%,batch.ilike.%${clean}%,code.ilike.%${clean}%`)
+    .limit(30);
+
+  if (error) return { medicines: [], error: error.message };
+  return {
+    medicines: (data ?? []).map((r) => rowToMedicine(r as DbMedicineRow)),
+    error: null,
+  };
+}
+
+export async function sb_fetchMedicines(tenantId: string): Promise<{ medicines: Medicine[]; error: string | null }> {
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { medicines: [], error: "Tenant ID required" };
+
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { medicines: [], error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
+
+  const { data, error } = await supabase
+    .from("medicines")
+    .select("*")
+    .eq("tenant_id", cleanTenantId)
     .order("name", { ascending: true });
 
   if (error) return { medicines: [], error: error.message };
@@ -145,9 +180,15 @@ export async function sb_fetchMedicines(tenantId: string): Promise<{ medicines: 
 // ── CREATE ────────────────────────────────────────────────────────────────────
 
 export async function sb_insertMedicine(tenantId: string, medicine: Medicine): Promise<{ error: string | null }> {
-  if (!tenantId) return { error: "Tenant ID required" };
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { error: "Tenant ID required" };
 
-  const row = medicineToRow(tenantId, medicine);
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
+
+  const row = medicineToRow(cleanTenantId, medicine);
   const { error } = await supabase
     .from("medicines")
     .insert(row);
@@ -162,7 +203,13 @@ export async function sb_updateMedicine(
   id: string,
   patch: Partial<Medicine>,
 ): Promise<{ error: string | null }> {
-  if (!tenantId) return { error: "Tenant ID required" };
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { error: "Tenant ID required" };
+
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
 
   const updateData: Record<string, any> = {
     updated_at: new Date().toISOString(),
@@ -196,7 +243,7 @@ export async function sb_updateMedicine(
     .from("medicines")
     .update(updateData)
     .eq("id", id)
-    .eq("tenant_id", tenantId);
+    .eq("tenant_id", cleanTenantId);
 
   return { error: error?.message ?? null };
 }
@@ -204,13 +251,19 @@ export async function sb_updateMedicine(
 // ── DELETE ────────────────────────────────────────────────────────────────────
 
 export async function sb_deleteMedicine(tenantId: string, id: string): Promise<{ error: string | null }> {
-  if (!tenantId) return { error: "Tenant ID required" };
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { error: "Tenant ID required" };
+
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
 
   const { error } = await supabase
     .from("medicines")
     .delete()
     .eq("id", id)
-    .eq("tenant_id", tenantId);
+    .eq("tenant_id", cleanTenantId);
 
   return { error: error?.message ?? null };
 }
@@ -218,9 +271,19 @@ export async function sb_deleteMedicine(tenantId: string, id: string): Promise<{
 // ── BULK INSERT ───────────────────────────────────────────────────────────────
 
 export async function sb_bulkInsertMedicines(tenantId: string, list: Medicine[]): Promise<{ error: string | null }> {
-  if (!tenantId || list.length === 0) return { error: null };
+  if (list.length === 0) return { error: null };
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { error: "Tenant ID required for medicine import" };
 
-  const rows = list.map((m) => medicineToRow(tenantId, m));
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
+
+  const rows = list.map((m) => ({
+    ...medicineToRow(cleanTenantId, m),
+    tenant_id: cleanTenantId,
+  }));
   const CHUNK_SIZE = 200;
   for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
     const chunk = rows.slice(i, i + CHUNK_SIZE);

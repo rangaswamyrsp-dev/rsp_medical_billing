@@ -25,7 +25,13 @@ import { actions, useStore } from "@/lib/store";
 import { useTenant } from "@/lib/tenant";
 import type { Medicine } from "@/data/medicines";
 import { normalizeMedName } from "@/lib/medicines-supabase";
-import { resolveSmartStorageLocation } from "@/lib/storage-service";
+import {
+  resolveSmartStorageLocation,
+  formatStorageLocation,
+  findMatchingStorageRule,
+  isRackRequired,
+  isBoxRequired,
+} from "@/lib/storage-service";
 import { MedicineImportModal } from "@/components/app/MedicineImportModal";
 import { exportInventoryToExcel } from "@/lib/inventory-excel";
 import {
@@ -67,6 +73,7 @@ const EMPTY: Omit<Medicine, "id"> = {
 function MedicinesPage() {
   const meds = useStore((s) => s.medicines);
   const suppliers = useStore((s) => s.suppliers);
+  const storageRules = useStore((s) => s.storageRules) || [];
   const tenant = useTenant();
 
   const [query, setQuery] = useState("");
@@ -99,17 +106,18 @@ function MedicinesPage() {
     const rules = useStore.getState().storageRules || [];
     const settings = useStore.getState().storageSettings;
     const resolved = resolveSmartStorageLocation(med, rules, meds, settings);
-    if (!resolved || !resolved.rack) {
+    if (!resolved || (!resolved.rack && !resolved.box_no)) {
       return toast.error("No free box or rack available. Check your Rack Management rules.");
     }
     const { error } = await actions.updateMedicine(med.id, {
-      rack: resolved.rack,
+      rack: resolved.rack || "",
       box_no: resolved.box_no || "",
     });
     if (error) {
       toast.error(`Failed to assign: ${error}`);
     } else {
-      toast.success(`Assigned ${med.name} to Rack ${resolved.rack}${resolved.box_no ? `, Box ${resolved.box_no}` : ""}`);
+      const locStr = formatStorageLocation({ rack: resolved.rack, box_no: resolved.box_no });
+      toast.success(`Assigned ${med.name} to location ${locStr}`);
     }
   };
   const [form, setForm] = useState<Omit<Medicine, "id">>(EMPTY);
@@ -769,7 +777,7 @@ function MedicinesPage() {
 
                 {/* ── SEPARATE UNIT COLUMN (UNIT LABEL ONLY) ── */}
                 <TableHead className="w-20 px-3">Unit</TableHead>
-                <TableHead className="w-28 px-3 text-center">Rack + Box No.</TableHead>
+                <TableHead className="w-28 px-3 text-center">Location</TableHead>
 
                 <TableHead className="w-14 px-3 text-center">Actions</TableHead>
               </TableRow>
@@ -901,7 +909,7 @@ function MedicinesPage() {
                       {(m.rack || (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic")) ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                           <MapPin className="h-3 w-3 text-blue-500 shrink-0" />
-                          {(m.rack && m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic") ? `${m.rack}-${m.box_no}` : (m.rack || m.box_no || "-")}
+                          {formatStorageLocation(m, undefined, storageRules)}
                         </span>
                       ) : (
                         <button
@@ -1095,21 +1103,56 @@ function MedicinesPage() {
               />
             </div>
 
-            {/* Location: Rack + Box No. */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Field
-                label="Rack / Shelf"
-                value={form.rack ?? ""}
-                onChange={(v) => setForm({ ...form, rack: v })}
-                placeholder="e.g. Rack A, R1"
-              />
-              <Field
-                label="Box No."
-                value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" ? form.box_no : ""}
-                onChange={(v) => setForm({ ...form, box_no: v })}
-                placeholder="e.g. Box 12, B04"
-              />
-            </div>
+            {/* Location: Mode-aware Rack / Box No. */}
+            {(() => {
+              const activeRule = findMatchingStorageRule(form, storageRules).rule;
+              const mode = activeRule?.storage_mode;
+              const showRack = !activeRule || isRackRequired(mode);
+              const showBox = !activeRule || isBoxRequired(mode);
+
+              if (showRack && showBox) {
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Field
+                      label="Rack / Shelf"
+                      value={form.rack ?? ""}
+                      onChange={(v) => setForm({ ...form, rack: v })}
+                      placeholder="e.g. Rack A, R1"
+                    />
+                    <Field
+                      label="Box No."
+                      value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" ? form.box_no : ""}
+                      onChange={(v) => setForm({ ...form, box_no: v })}
+                      placeholder="e.g. B-001 or Box-1"
+                    />
+                  </div>
+                );
+              }
+
+              if (showBox) {
+                return (
+                  <Field
+                    label="Box No. (Box Only Mode)"
+                    value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" ? form.box_no : ""}
+                    onChange={(v) => setForm({ ...form, box_no: v, rack: "" })}
+                    placeholder="e.g. B-001 or Box-21"
+                  />
+                );
+              }
+
+              if (showRack) {
+                return (
+                  <Field
+                    label="Rack / Shelf (Rack Only Mode)"
+                    value={form.rack ?? ""}
+                    onChange={(v) => setForm({ ...form, rack: v, box_no: "" })}
+                    placeholder="e.g. R-SYR01"
+                  />
+                );
+              }
+
+              return null;
+            })()}
 
             {/* Row 5: Pricing & Taxation */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">

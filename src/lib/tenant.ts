@@ -181,6 +181,15 @@ let loaded = false;
 const listeners = new Set<() => void>();
 function emit() { listeners.forEach((l) => l()); }
 
+function getSessionAuthUserTenant(): { tenantId?: string; store?: string; name?: string; phone?: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem("rsp_auth_user") ?? localStorage.getItem("rsp_auth_user");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return null;
+}
+
 function loadTenants() {
   if (loaded || typeof window === "undefined") return;
   try {
@@ -193,8 +202,13 @@ function loadTenants() {
     } else {
       localStorage.setItem(TENANTS_KEY, JSON.stringify(tenants));
     }
-    activeId = localStorage.getItem(ACTIVE_KEY) ?? tenants[0].id;
-    if (!tenants.find((t) => t.id === activeId)) activeId = tenants[0].id;
+    const sessionUser = getSessionAuthUserTenant();
+    if (sessionUser?.tenantId) {
+      activeId = sessionUser.tenantId;
+    } else {
+      activeId = localStorage.getItem(ACTIVE_KEY) ?? tenants[0].id;
+      if (!tenants.find((t) => t.id === activeId)) activeId = tenants[0].id;
+    }
   } catch {
     /* keep defaults */
   }
@@ -213,6 +227,22 @@ export function listTenants(): Tenant[] {
 
 export function getActiveTenant(): Tenant {
   loadTenants();
+  const sessionUser = getSessionAuthUserTenant();
+  if (sessionUser?.tenantId) {
+    const match = tenants.find((t) => t.id === sessionUser.tenantId);
+    if (match) return match;
+    // Runtime tenant guarantee so useTenant().id never falls back to T001
+    return {
+      id: sessionUser.tenantId,
+      name: sessionUser.store || "My Medical Store",
+      type: "Medical",
+      storeKey: `rsp_store_${sessionUser.tenantId}`,
+      admin: { name: sessionUser.name || "Admin", phone: sessionUser.phone || "", password: "" },
+      features: defaultFeatures("Medical"),
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+  }
   return tenants.find((t) => t.id === activeId) ?? tenants[0];
 }
 
@@ -344,7 +374,11 @@ export function useTypeCopy(): TypeCopy {
  * seedNewTenantStore() after a successful Supabase insert.
  */
 export function buildNewTenant(input: {
-  name: string; type: BusinessType; adminName: string; adminPhone: string; adminPassword: string;
+  name: string;
+  type: BusinessType;
+  adminName: string;
+  adminPhone: string;
+  adminPassword?: string;
 }): Tenant {
   const id = "T" + (Date.now() % 1000000).toString().padStart(6, "0");
   return {
@@ -352,7 +386,11 @@ export function buildNewTenant(input: {
     name: input.name.trim(),
     type: input.type,
     storeKey: `rsp_store::${id}`,
-    admin: { name: input.adminName.trim(), phone: input.adminPhone.trim(), password: input.adminPassword },
+    admin: {
+      name: input.adminName.trim(),
+      phone: input.adminPhone.trim(),
+      password: input.adminPassword || "[AUTH_MANAGED]",
+    },
     features: defaultFeatures(input.type),
     active: true,
     createdAt: new Date().toISOString(),

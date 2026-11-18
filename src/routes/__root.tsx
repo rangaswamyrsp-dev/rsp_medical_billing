@@ -34,7 +34,7 @@ function NotFoundComponent() {
   );
 }
 
-function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
+function ErrorComponent({ error, reset }: { error: unknown; reset: () => void }) {
   console.error(error);
   const router = useRouter();
   useEffect(() => {
@@ -50,6 +50,15 @@ function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
         <p className="mt-2 text-sm text-muted-foreground">
           Something went wrong on our end. You can try refreshing or head back home.
         </p>
+        {Boolean(error) && (
+          <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-left text-xs text-red-800 max-h-48 overflow-auto font-mono">
+            <div className="font-semibold mb-1">Error details:</div>
+            <div>{error instanceof Error ? error.message : String(error)}</div>
+            {error instanceof Error && error.stack && (
+              <div className="mt-2 text-[10px] text-red-600 whitespace-pre-wrap">{error.stack}</div>
+            )}
+          </div>
+        )}
         <div className="mt-6 flex flex-wrap justify-center gap-2">
           <button
             onClick={() => {
@@ -99,7 +108,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         href: "https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap",
       },
       { rel: "stylesheet", href: appCss },
-      { rel: "icon", href: "/MEDIBILL.png", type: "image/jpeg" },
+      { rel: "icon", href: "/rspmedibill-logo.jpeg", type: "image/jpeg" },
     ],
   }),
   shellComponent: RootShell,

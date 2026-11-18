@@ -12,7 +12,8 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as MedicineLookupRouteImport } from './routes/medicine-lookup'
-import { Route as SuperadminRouteImport } from './routes/superadmin'
+import { Route as PartnerRouteRouteImport } from './routes/partner/route'
+import { Route as SuperadminRouteRouteImport } from './routes/superadmin/route'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppAccountsRouteImport } from './routes/_app/accounts'
 import { Route as AppAuditRouteImport } from './routes/_app/audit'
@@ -26,6 +27,7 @@ import { Route as AppGstRouteImport } from './routes/_app/gst'
 import { Route as AppHelpRouteImport } from './routes/_app/help'
 import { Route as AppInventoryRouteImport } from './routes/_app/inventory'
 import { Route as AppLoansRouteImport } from './routes/_app/loans'
+import { Route as AppMedicineSearchRouteImport } from './routes/_app/medicine-search'
 import { Route as AppMedicinesRouteImport } from './routes/_app/medicines'
 import { Route as AppPaymentsRouteImport } from './routes/_app/payments'
 import { Route as AppPurchaseRouteImport } from './routes/_app/purchase'
@@ -36,7 +38,44 @@ import { Route as AppReportsRouteImport } from './routes/_app/reports'
 import { Route as AppSalesRouteImport } from './routes/_app/sales'
 import { Route as AppSalesReturnsRouteImport } from './routes/_app/sales-returns'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
+import { Route as AppStockAdjustmentsRouteImport } from './routes/_app/stock-adjustments'
+import { Route as AppStockAuditHistoryRouteImport } from './routes/_app/stock-audit-history'
 import { Route as AppSuppliersRouteImport } from './routes/_app/suppliers'
+import { Route as PartnerIndexRouteImport } from './routes/partner/index'
+import { Route as PartnerDashboardRouteImport } from './routes/partner/dashboard'
+import { Route as PartnerEarningsRouteImport } from './routes/partner/earnings'
+import { Route as PartnerLoginRouteImport } from './routes/partner/login'
+import { Route as PartnerPayoutsRouteImport } from './routes/partner/payouts'
+import { Route as PartnerProfileRouteImport } from './routes/partner/profile'
+import { Route as PartnerRegisterShopRouteImport } from './routes/partner/register-shop'
+import { Route as PartnerResetRequestRouteImport } from './routes/partner/reset-request'
+import { Route as PartnerSetPasswordRouteImport } from './routes/partner/set-password'
+import { Route as PartnerShopsRouteImport } from './routes/partner/shops'
+import { Route as PartnerSupportRouteImport } from './routes/partner/support'
+import { Route as PartnerTermsRouteImport } from './routes/partner/terms'
+import { Route as SuperadminIndexRouteImport } from './routes/superadmin/index'
+import { Route as SuperadminAuditLogsRouteImport } from './routes/superadmin/audit-logs'
+import { Route as SuperadminClientsRouteImport } from './routes/superadmin/clients'
+import { Route as SuperadminCommissionsRouteImport } from './routes/superadmin/commissions'
+import { Route as SuperadminCompanyMasterRouteImport } from './routes/superadmin/company-master'
+import { Route as SuperadminDashboardRouteImport } from './routes/superadmin/dashboard'
+import { Route as SuperadminDemoRequestsRouteImport } from './routes/superadmin/demo-requests'
+import { Route as SuperadminDosageFormsRouteImport } from './routes/superadmin/dosage-forms'
+import { Route as SuperadminInstallationsRouteImport } from './routes/superadmin/installations'
+import { Route as SuperadminLoginRouteImport } from './routes/superadmin/login'
+import { Route as SuperadminMedicineCatalogueRouteImport } from './routes/superadmin/medicine-catalogue'
+import { Route as SuperadminMedicineRequestsRouteImport } from './routes/superadmin/medicine-requests'
+import { Route as SuperadminMedicineSearchRouteImport } from './routes/superadmin/medicine-search'
+import { Route as SuperadminMedicineTypesRouteImport } from './routes/superadmin/medicine-types'
+import { Route as SuperadminNotificationsRouteImport } from './routes/superadmin/notifications'
+import { Route as SuperadminPlansRouteImport } from './routes/superadmin/plans'
+import { Route as SuperadminReferralPartnersRouteImport } from './routes/superadmin/referral-partners'
+import { Route as SuperadminReportsRouteImport } from './routes/superadmin/reports'
+import { Route as SuperadminSettingsRouteImport } from './routes/superadmin/settings'
+import { Route as SuperadminStrengthUnitsRouteImport } from './routes/superadmin/strength-units'
+import { Route as SuperadminSubscriptionsRouteImport } from './routes/superadmin/subscriptions'
+import { Route as SuperadminWithdrawalsRouteImport } from './routes/superadmin/withdrawals'
+import { Route as AppMedicinesDataEntryRouteImport } from './routes/_app/medicines_.data-entry'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -52,7 +91,12 @@ const MedicineLookupRoute = MedicineLookupRouteImport.update({
   path: '/medicine-lookup',
   getParentRoute: () => rootRouteImport,
 } as any)
-const SuperadminRoute = SuperadminRouteImport.update({
+const PartnerRouteRoute = PartnerRouteRouteImport.update({
+  id: '/partner',
+  path: '/partner',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SuperadminRouteRoute = SuperadminRouteRouteImport.update({
   id: '/superadmin',
   path: '/superadmin',
   getParentRoute: () => rootRouteImport,
@@ -122,6 +166,11 @@ const AppLoansRoute = AppLoansRouteImport.update({
   path: '/loans',
   getParentRoute: () => AppRoute,
 } as any)
+const AppMedicineSearchRoute = AppMedicineSearchRouteImport.update({
+  id: '/medicine-search',
+  path: '/medicine-search',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppMedicinesRoute = AppMedicinesRouteImport.update({
   id: '/medicines',
   path: '/medicines',
@@ -172,17 +221,207 @@ const AppSettingsRoute = AppSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => AppRoute,
 } as any)
+const AppStockAdjustmentsRoute = AppStockAdjustmentsRouteImport.update({
+  id: '/stock-adjustments',
+  path: '/stock-adjustments',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppStockAuditHistoryRoute = AppStockAuditHistoryRouteImport.update({
+  id: '/stock-audit-history',
+  path: '/stock-audit-history',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppSuppliersRoute = AppSuppliersRouteImport.update({
   id: '/suppliers',
   path: '/suppliers',
   getParentRoute: () => AppRoute,
 } as any)
+const PartnerIndexRoute = PartnerIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerDashboardRoute = PartnerDashboardRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerEarningsRoute = PartnerEarningsRouteImport.update({
+  id: '/earnings',
+  path: '/earnings',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerLoginRoute = PartnerLoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerPayoutsRoute = PartnerPayoutsRouteImport.update({
+  id: '/payouts',
+  path: '/payouts',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerProfileRoute = PartnerProfileRouteImport.update({
+  id: '/profile',
+  path: '/profile',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerRegisterShopRoute = PartnerRegisterShopRouteImport.update({
+  id: '/register-shop',
+  path: '/register-shop',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerResetRequestRoute = PartnerResetRequestRouteImport.update({
+  id: '/reset-request',
+  path: '/reset-request',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerSetPasswordRoute = PartnerSetPasswordRouteImport.update({
+  id: '/set-password',
+  path: '/set-password',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerShopsRoute = PartnerShopsRouteImport.update({
+  id: '/shops',
+  path: '/shops',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerSupportRoute = PartnerSupportRouteImport.update({
+  id: '/support',
+  path: '/support',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const PartnerTermsRoute = PartnerTermsRouteImport.update({
+  id: '/terms',
+  path: '/terms',
+  getParentRoute: () => PartnerRouteRoute,
+} as any)
+const SuperadminIndexRoute = SuperadminIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminAuditLogsRoute = SuperadminAuditLogsRouteImport.update({
+  id: '/audit-logs',
+  path: '/audit-logs',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminClientsRoute = SuperadminClientsRouteImport.update({
+  id: '/clients',
+  path: '/clients',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminCommissionsRoute = SuperadminCommissionsRouteImport.update({
+  id: '/commissions',
+  path: '/commissions',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminCompanyMasterRoute = SuperadminCompanyMasterRouteImport.update({
+  id: '/company-master',
+  path: '/company-master',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminDashboardRoute = SuperadminDashboardRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminDemoRequestsRoute = SuperadminDemoRequestsRouteImport.update({
+  id: '/demo-requests',
+  path: '/demo-requests',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminDosageFormsRoute = SuperadminDosageFormsRouteImport.update({
+  id: '/dosage-forms',
+  path: '/dosage-forms',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminInstallationsRoute = SuperadminInstallationsRouteImport.update({
+  id: '/installations',
+  path: '/installations',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminLoginRoute = SuperadminLoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminMedicineCatalogueRoute =
+  SuperadminMedicineCatalogueRouteImport.update({
+    id: '/medicine-catalogue',
+    path: '/medicine-catalogue',
+    getParentRoute: () => SuperadminRouteRoute,
+  } as any)
+const SuperadminMedicineRequestsRoute =
+  SuperadminMedicineRequestsRouteImport.update({
+    id: '/medicine-requests',
+    path: '/medicine-requests',
+    getParentRoute: () => SuperadminRouteRoute,
+  } as any)
+const SuperadminMedicineSearchRoute =
+  SuperadminMedicineSearchRouteImport.update({
+    id: '/medicine-search',
+    path: '/medicine-search',
+    getParentRoute: () => SuperadminRouteRoute,
+  } as any)
+const SuperadminMedicineTypesRoute = SuperadminMedicineTypesRouteImport.update({
+  id: '/medicine-types',
+  path: '/medicine-types',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminNotificationsRoute = SuperadminNotificationsRouteImport.update({
+  id: '/notifications',
+  path: '/notifications',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminPlansRoute = SuperadminPlansRouteImport.update({
+  id: '/plans',
+  path: '/plans',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminReferralPartnersRoute =
+  SuperadminReferralPartnersRouteImport.update({
+    id: '/referral-partners',
+    path: '/referral-partners',
+    getParentRoute: () => SuperadminRouteRoute,
+  } as any)
+const SuperadminReportsRoute = SuperadminReportsRouteImport.update({
+  id: '/reports',
+  path: '/reports',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminSettingsRoute = SuperadminSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminStrengthUnitsRoute = SuperadminStrengthUnitsRouteImport.update({
+  id: '/strength-units',
+  path: '/strength-units',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminSubscriptionsRoute = SuperadminSubscriptionsRouteImport.update({
+  id: '/subscriptions',
+  path: '/subscriptions',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const SuperadminWithdrawalsRoute = SuperadminWithdrawalsRouteImport.update({
+  id: '/withdrawals',
+  path: '/withdrawals',
+  getParentRoute: () => SuperadminRouteRoute,
+} as any)
+const AppMedicinesDataEntryRoute = AppMedicinesDataEntryRouteImport.update({
+  id: '/medicines_/data-entry',
+  path: '/medicines/data-entry',
+  getParentRoute: () => AppRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
+  '/partner': typeof PartnerRouteRouteWithChildren
+  '/superadmin': typeof SuperadminRouteRouteWithChildren
   '/': typeof AppIndexRoute
   '/login': typeof LoginRoute
   '/medicine-lookup': typeof MedicineLookupRoute
-  '/superadmin': typeof SuperadminRoute
   '/accounts': typeof AppAccountsRoute
   '/audit': typeof AppAuditRoute
   '/audit-inventory': typeof AppAuditInventoryRoute
@@ -195,6 +434,7 @@ export interface FileRoutesByFullPath {
   '/help': typeof AppHelpRoute
   '/inventory': typeof AppInventoryRoute
   '/loans': typeof AppLoansRoute
+  '/medicine-search': typeof AppMedicineSearchRoute
   '/medicines': typeof AppMedicinesRoute
   '/payments': typeof AppPaymentsRoute
   '/purchase': typeof AppPurchaseRoute
@@ -205,12 +445,48 @@ export interface FileRoutesByFullPath {
   '/sales': typeof AppSalesRoute
   '/sales-returns': typeof AppSalesReturnsRoute
   '/settings': typeof AppSettingsRoute
+  '/stock-adjustments': typeof AppStockAdjustmentsRoute
+  '/stock-audit-history': typeof AppStockAuditHistoryRoute
   '/suppliers': typeof AppSuppliersRoute
+  '/partner/dashboard': typeof PartnerDashboardRoute
+  '/partner/earnings': typeof PartnerEarningsRoute
+  '/partner/login': typeof PartnerLoginRoute
+  '/partner/payouts': typeof PartnerPayoutsRoute
+  '/partner/profile': typeof PartnerProfileRoute
+  '/partner/register-shop': typeof PartnerRegisterShopRoute
+  '/partner/reset-request': typeof PartnerResetRequestRoute
+  '/partner/set-password': typeof PartnerSetPasswordRoute
+  '/partner/shops': typeof PartnerShopsRoute
+  '/partner/support': typeof PartnerSupportRoute
+  '/partner/terms': typeof PartnerTermsRoute
+  '/superadmin/audit-logs': typeof SuperadminAuditLogsRoute
+  '/superadmin/clients': typeof SuperadminClientsRoute
+  '/superadmin/commissions': typeof SuperadminCommissionsRoute
+  '/superadmin/company-master': typeof SuperadminCompanyMasterRoute
+  '/superadmin/dashboard': typeof SuperadminDashboardRoute
+  '/superadmin/demo-requests': typeof SuperadminDemoRequestsRoute
+  '/superadmin/dosage-forms': typeof SuperadminDosageFormsRoute
+  '/superadmin/installations': typeof SuperadminInstallationsRoute
+  '/superadmin/login': typeof SuperadminLoginRoute
+  '/superadmin/medicine-catalogue': typeof SuperadminMedicineCatalogueRoute
+  '/superadmin/medicine-requests': typeof SuperadminMedicineRequestsRoute
+  '/superadmin/medicine-search': typeof SuperadminMedicineSearchRoute
+  '/superadmin/medicine-types': typeof SuperadminMedicineTypesRoute
+  '/superadmin/notifications': typeof SuperadminNotificationsRoute
+  '/superadmin/plans': typeof SuperadminPlansRoute
+  '/superadmin/referral-partners': typeof SuperadminReferralPartnersRoute
+  '/superadmin/reports': typeof SuperadminReportsRoute
+  '/superadmin/settings': typeof SuperadminSettingsRoute
+  '/superadmin/strength-units': typeof SuperadminStrengthUnitsRoute
+  '/superadmin/subscriptions': typeof SuperadminSubscriptionsRoute
+  '/superadmin/withdrawals': typeof SuperadminWithdrawalsRoute
+  '/partner/': typeof PartnerIndexRoute
+  '/superadmin/': typeof SuperadminIndexRoute
+  '/medicines/data-entry': typeof AppMedicinesDataEntryRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/medicine-lookup': typeof MedicineLookupRoute
-  '/superadmin': typeof SuperadminRoute
   '/accounts': typeof AppAccountsRoute
   '/audit': typeof AppAuditRoute
   '/audit-inventory': typeof AppAuditInventoryRoute
@@ -223,6 +499,7 @@ export interface FileRoutesByTo {
   '/help': typeof AppHelpRoute
   '/inventory': typeof AppInventoryRoute
   '/loans': typeof AppLoansRoute
+  '/medicine-search': typeof AppMedicineSearchRoute
   '/medicines': typeof AppMedicinesRoute
   '/payments': typeof AppPaymentsRoute
   '/purchase': typeof AppPurchaseRoute
@@ -233,15 +510,53 @@ export interface FileRoutesByTo {
   '/sales': typeof AppSalesRoute
   '/sales-returns': typeof AppSalesReturnsRoute
   '/settings': typeof AppSettingsRoute
+  '/stock-adjustments': typeof AppStockAdjustmentsRoute
+  '/stock-audit-history': typeof AppStockAuditHistoryRoute
   '/suppliers': typeof AppSuppliersRoute
+  '/partner/dashboard': typeof PartnerDashboardRoute
+  '/partner/earnings': typeof PartnerEarningsRoute
+  '/partner/login': typeof PartnerLoginRoute
+  '/partner/payouts': typeof PartnerPayoutsRoute
+  '/partner/profile': typeof PartnerProfileRoute
+  '/partner/register-shop': typeof PartnerRegisterShopRoute
+  '/partner/reset-request': typeof PartnerResetRequestRoute
+  '/partner/set-password': typeof PartnerSetPasswordRoute
+  '/partner/shops': typeof PartnerShopsRoute
+  '/partner/support': typeof PartnerSupportRoute
+  '/partner/terms': typeof PartnerTermsRoute
+  '/superadmin/audit-logs': typeof SuperadminAuditLogsRoute
+  '/superadmin/clients': typeof SuperadminClientsRoute
+  '/superadmin/commissions': typeof SuperadminCommissionsRoute
+  '/superadmin/company-master': typeof SuperadminCompanyMasterRoute
+  '/superadmin/dashboard': typeof SuperadminDashboardRoute
+  '/superadmin/demo-requests': typeof SuperadminDemoRequestsRoute
+  '/superadmin/dosage-forms': typeof SuperadminDosageFormsRoute
+  '/superadmin/installations': typeof SuperadminInstallationsRoute
+  '/superadmin/login': typeof SuperadminLoginRoute
+  '/superadmin/medicine-catalogue': typeof SuperadminMedicineCatalogueRoute
+  '/superadmin/medicine-requests': typeof SuperadminMedicineRequestsRoute
+  '/superadmin/medicine-search': typeof SuperadminMedicineSearchRoute
+  '/superadmin/medicine-types': typeof SuperadminMedicineTypesRoute
+  '/superadmin/notifications': typeof SuperadminNotificationsRoute
+  '/superadmin/plans': typeof SuperadminPlansRoute
+  '/superadmin/referral-partners': typeof SuperadminReferralPartnersRoute
+  '/superadmin/reports': typeof SuperadminReportsRoute
+  '/superadmin/settings': typeof SuperadminSettingsRoute
+  '/superadmin/strength-units': typeof SuperadminStrengthUnitsRoute
+  '/superadmin/subscriptions': typeof SuperadminSubscriptionsRoute
+  '/superadmin/withdrawals': typeof SuperadminWithdrawalsRoute
   '/': typeof AppIndexRoute
+  '/partner': typeof PartnerIndexRoute
+  '/superadmin': typeof SuperadminIndexRoute
+  '/medicines/data-entry': typeof AppMedicinesDataEntryRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
+  '/partner': typeof PartnerRouteRouteWithChildren
+  '/superadmin': typeof SuperadminRouteRouteWithChildren
   '/_app': typeof AppRouteWithChildren
   '/login': typeof LoginRoute
   '/medicine-lookup': typeof MedicineLookupRoute
-  '/superadmin': typeof SuperadminRoute
   '/_app/accounts': typeof AppAccountsRoute
   '/_app/audit': typeof AppAuditRoute
   '/_app/audit-inventory': typeof AppAuditInventoryRoute
@@ -254,6 +569,7 @@ export interface FileRoutesById {
   '/_app/help': typeof AppHelpRoute
   '/_app/inventory': typeof AppInventoryRoute
   '/_app/loans': typeof AppLoansRoute
+  '/_app/medicine-search': typeof AppMedicineSearchRoute
   '/_app/medicines': typeof AppMedicinesRoute
   '/_app/payments': typeof AppPaymentsRoute
   '/_app/purchase': typeof AppPurchaseRoute
@@ -264,16 +580,54 @@ export interface FileRoutesById {
   '/_app/sales': typeof AppSalesRoute
   '/_app/sales-returns': typeof AppSalesReturnsRoute
   '/_app/settings': typeof AppSettingsRoute
+  '/_app/stock-adjustments': typeof AppStockAdjustmentsRoute
+  '/_app/stock-audit-history': typeof AppStockAuditHistoryRoute
   '/_app/suppliers': typeof AppSuppliersRoute
+  '/partner/dashboard': typeof PartnerDashboardRoute
+  '/partner/earnings': typeof PartnerEarningsRoute
+  '/partner/login': typeof PartnerLoginRoute
+  '/partner/payouts': typeof PartnerPayoutsRoute
+  '/partner/profile': typeof PartnerProfileRoute
+  '/partner/register-shop': typeof PartnerRegisterShopRoute
+  '/partner/reset-request': typeof PartnerResetRequestRoute
+  '/partner/set-password': typeof PartnerSetPasswordRoute
+  '/partner/shops': typeof PartnerShopsRoute
+  '/partner/support': typeof PartnerSupportRoute
+  '/partner/terms': typeof PartnerTermsRoute
+  '/superadmin/audit-logs': typeof SuperadminAuditLogsRoute
+  '/superadmin/clients': typeof SuperadminClientsRoute
+  '/superadmin/commissions': typeof SuperadminCommissionsRoute
+  '/superadmin/company-master': typeof SuperadminCompanyMasterRoute
+  '/superadmin/dashboard': typeof SuperadminDashboardRoute
+  '/superadmin/demo-requests': typeof SuperadminDemoRequestsRoute
+  '/superadmin/dosage-forms': typeof SuperadminDosageFormsRoute
+  '/superadmin/installations': typeof SuperadminInstallationsRoute
+  '/superadmin/login': typeof SuperadminLoginRoute
+  '/superadmin/medicine-catalogue': typeof SuperadminMedicineCatalogueRoute
+  '/superadmin/medicine-requests': typeof SuperadminMedicineRequestsRoute
+  '/superadmin/medicine-search': typeof SuperadminMedicineSearchRoute
+  '/superadmin/medicine-types': typeof SuperadminMedicineTypesRoute
+  '/superadmin/notifications': typeof SuperadminNotificationsRoute
+  '/superadmin/plans': typeof SuperadminPlansRoute
+  '/superadmin/referral-partners': typeof SuperadminReferralPartnersRoute
+  '/superadmin/reports': typeof SuperadminReportsRoute
+  '/superadmin/settings': typeof SuperadminSettingsRoute
+  '/superadmin/strength-units': typeof SuperadminStrengthUnitsRoute
+  '/superadmin/subscriptions': typeof SuperadminSubscriptionsRoute
+  '/superadmin/withdrawals': typeof SuperadminWithdrawalsRoute
   '/_app/': typeof AppIndexRoute
+  '/partner/': typeof PartnerIndexRoute
+  '/superadmin/': typeof SuperadminIndexRoute
+  '/_app/medicines_/data-entry': typeof AppMedicinesDataEntryRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
+    | '/partner'
+    | '/superadmin'
     | '/'
     | '/login'
     | '/medicine-lookup'
-    | '/superadmin'
     | '/accounts'
     | '/audit'
     | '/audit-inventory'
@@ -286,6 +640,7 @@ export interface FileRouteTypes {
     | '/help'
     | '/inventory'
     | '/loans'
+    | '/medicine-search'
     | '/medicines'
     | '/payments'
     | '/purchase'
@@ -296,12 +651,48 @@ export interface FileRouteTypes {
     | '/sales'
     | '/sales-returns'
     | '/settings'
+    | '/stock-adjustments'
+    | '/stock-audit-history'
     | '/suppliers'
+    | '/partner/dashboard'
+    | '/partner/earnings'
+    | '/partner/login'
+    | '/partner/payouts'
+    | '/partner/profile'
+    | '/partner/register-shop'
+    | '/partner/reset-request'
+    | '/partner/set-password'
+    | '/partner/shops'
+    | '/partner/support'
+    | '/partner/terms'
+    | '/superadmin/audit-logs'
+    | '/superadmin/clients'
+    | '/superadmin/commissions'
+    | '/superadmin/company-master'
+    | '/superadmin/dashboard'
+    | '/superadmin/demo-requests'
+    | '/superadmin/dosage-forms'
+    | '/superadmin/installations'
+    | '/superadmin/login'
+    | '/superadmin/medicine-catalogue'
+    | '/superadmin/medicine-requests'
+    | '/superadmin/medicine-search'
+    | '/superadmin/medicine-types'
+    | '/superadmin/notifications'
+    | '/superadmin/plans'
+    | '/superadmin/referral-partners'
+    | '/superadmin/reports'
+    | '/superadmin/settings'
+    | '/superadmin/strength-units'
+    | '/superadmin/subscriptions'
+    | '/superadmin/withdrawals'
+    | '/partner/'
+    | '/superadmin/'
+    | '/medicines/data-entry'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
     | '/medicine-lookup'
-    | '/superadmin'
     | '/accounts'
     | '/audit'
     | '/audit-inventory'
@@ -314,6 +705,7 @@ export interface FileRouteTypes {
     | '/help'
     | '/inventory'
     | '/loans'
+    | '/medicine-search'
     | '/medicines'
     | '/payments'
     | '/purchase'
@@ -324,14 +716,52 @@ export interface FileRouteTypes {
     | '/sales'
     | '/sales-returns'
     | '/settings'
+    | '/stock-adjustments'
+    | '/stock-audit-history'
     | '/suppliers'
+    | '/partner/dashboard'
+    | '/partner/earnings'
+    | '/partner/login'
+    | '/partner/payouts'
+    | '/partner/profile'
+    | '/partner/register-shop'
+    | '/partner/reset-request'
+    | '/partner/set-password'
+    | '/partner/shops'
+    | '/partner/support'
+    | '/partner/terms'
+    | '/superadmin/audit-logs'
+    | '/superadmin/clients'
+    | '/superadmin/commissions'
+    | '/superadmin/company-master'
+    | '/superadmin/dashboard'
+    | '/superadmin/demo-requests'
+    | '/superadmin/dosage-forms'
+    | '/superadmin/installations'
+    | '/superadmin/login'
+    | '/superadmin/medicine-catalogue'
+    | '/superadmin/medicine-requests'
+    | '/superadmin/medicine-search'
+    | '/superadmin/medicine-types'
+    | '/superadmin/notifications'
+    | '/superadmin/plans'
+    | '/superadmin/referral-partners'
+    | '/superadmin/reports'
+    | '/superadmin/settings'
+    | '/superadmin/strength-units'
+    | '/superadmin/subscriptions'
+    | '/superadmin/withdrawals'
     | '/'
+    | '/partner'
+    | '/superadmin'
+    | '/medicines/data-entry'
   id:
     | '__root__'
+    | '/partner'
+    | '/superadmin'
     | '/_app'
     | '/login'
     | '/medicine-lookup'
-    | '/superadmin'
     | '/_app/accounts'
     | '/_app/audit'
     | '/_app/audit-inventory'
@@ -344,6 +774,7 @@ export interface FileRouteTypes {
     | '/_app/help'
     | '/_app/inventory'
     | '/_app/loans'
+    | '/_app/medicine-search'
     | '/_app/medicines'
     | '/_app/payments'
     | '/_app/purchase'
@@ -354,15 +785,53 @@ export interface FileRouteTypes {
     | '/_app/sales'
     | '/_app/sales-returns'
     | '/_app/settings'
+    | '/_app/stock-adjustments'
+    | '/_app/stock-audit-history'
     | '/_app/suppliers'
+    | '/partner/dashboard'
+    | '/partner/earnings'
+    | '/partner/login'
+    | '/partner/payouts'
+    | '/partner/profile'
+    | '/partner/register-shop'
+    | '/partner/reset-request'
+    | '/partner/set-password'
+    | '/partner/shops'
+    | '/partner/support'
+    | '/partner/terms'
+    | '/superadmin/audit-logs'
+    | '/superadmin/clients'
+    | '/superadmin/commissions'
+    | '/superadmin/company-master'
+    | '/superadmin/dashboard'
+    | '/superadmin/demo-requests'
+    | '/superadmin/dosage-forms'
+    | '/superadmin/installations'
+    | '/superadmin/login'
+    | '/superadmin/medicine-catalogue'
+    | '/superadmin/medicine-requests'
+    | '/superadmin/medicine-search'
+    | '/superadmin/medicine-types'
+    | '/superadmin/notifications'
+    | '/superadmin/plans'
+    | '/superadmin/referral-partners'
+    | '/superadmin/reports'
+    | '/superadmin/settings'
+    | '/superadmin/strength-units'
+    | '/superadmin/subscriptions'
+    | '/superadmin/withdrawals'
     | '/_app/'
+    | '/partner/'
+    | '/superadmin/'
+    | '/_app/medicines_/data-entry'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
+  PartnerRouteRoute: typeof PartnerRouteRouteWithChildren
+  SuperadminRouteRoute: typeof SuperadminRouteRouteWithChildren
   AppRoute: typeof AppRouteWithChildren
   LoginRoute: typeof LoginRoute
   MedicineLookupRoute: typeof MedicineLookupRoute
-  SuperadminRoute: typeof SuperadminRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -388,11 +857,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof MedicineLookupRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/partner': {
+      id: '/partner'
+      path: '/partner'
+      fullPath: '/partner'
+      preLoaderRoute: typeof PartnerRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/superadmin': {
       id: '/superadmin'
       path: '/superadmin'
       fullPath: '/superadmin'
-      preLoaderRoute: typeof SuperadminRouteImport
+      preLoaderRoute: typeof SuperadminRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_app/': {
@@ -486,6 +962,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppLoansRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/medicine-search': {
+      id: '/_app/medicine-search'
+      path: '/medicine-search'
+      fullPath: '/medicine-search'
+      preLoaderRoute: typeof AppMedicineSearchRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/medicines': {
       id: '/_app/medicines'
       path: '/medicines'
@@ -556,6 +1039,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/stock-adjustments': {
+      id: '/_app/stock-adjustments'
+      path: '/stock-adjustments'
+      fullPath: '/stock-adjustments'
+      preLoaderRoute: typeof AppStockAdjustmentsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/stock-audit-history': {
+      id: '/_app/stock-audit-history'
+      path: '/stock-audit-history'
+      fullPath: '/stock-audit-history'
+      preLoaderRoute: typeof AppStockAuditHistoryRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/suppliers': {
       id: '/_app/suppliers'
       path: '/suppliers'
@@ -563,8 +1060,341 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSuppliersRouteImport
       parentRoute: typeof AppRoute
     }
+    '/partner/': {
+      id: '/partner/'
+      path: '/'
+      fullPath: '/partner/'
+      preLoaderRoute: typeof PartnerIndexRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/dashboard': {
+      id: '/partner/dashboard'
+      path: '/dashboard'
+      fullPath: '/partner/dashboard'
+      preLoaderRoute: typeof PartnerDashboardRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/earnings': {
+      id: '/partner/earnings'
+      path: '/earnings'
+      fullPath: '/partner/earnings'
+      preLoaderRoute: typeof PartnerEarningsRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/login': {
+      id: '/partner/login'
+      path: '/login'
+      fullPath: '/partner/login'
+      preLoaderRoute: typeof PartnerLoginRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/payouts': {
+      id: '/partner/payouts'
+      path: '/payouts'
+      fullPath: '/partner/payouts'
+      preLoaderRoute: typeof PartnerPayoutsRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/profile': {
+      id: '/partner/profile'
+      path: '/profile'
+      fullPath: '/partner/profile'
+      preLoaderRoute: typeof PartnerProfileRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/register-shop': {
+      id: '/partner/register-shop'
+      path: '/register-shop'
+      fullPath: '/partner/register-shop'
+      preLoaderRoute: typeof PartnerRegisterShopRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/reset-request': {
+      id: '/partner/reset-request'
+      path: '/reset-request'
+      fullPath: '/partner/reset-request'
+      preLoaderRoute: typeof PartnerResetRequestRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/set-password': {
+      id: '/partner/set-password'
+      path: '/set-password'
+      fullPath: '/partner/set-password'
+      preLoaderRoute: typeof PartnerSetPasswordRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/shops': {
+      id: '/partner/shops'
+      path: '/shops'
+      fullPath: '/partner/shops'
+      preLoaderRoute: typeof PartnerShopsRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/support': {
+      id: '/partner/support'
+      path: '/support'
+      fullPath: '/partner/support'
+      preLoaderRoute: typeof PartnerSupportRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/partner/terms': {
+      id: '/partner/terms'
+      path: '/terms'
+      fullPath: '/partner/terms'
+      preLoaderRoute: typeof PartnerTermsRouteImport
+      parentRoute: typeof PartnerRouteRoute
+    }
+    '/superadmin/': {
+      id: '/superadmin/'
+      path: '/'
+      fullPath: '/superadmin/'
+      preLoaderRoute: typeof SuperadminIndexRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/audit-logs': {
+      id: '/superadmin/audit-logs'
+      path: '/audit-logs'
+      fullPath: '/superadmin/audit-logs'
+      preLoaderRoute: typeof SuperadminAuditLogsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/clients': {
+      id: '/superadmin/clients'
+      path: '/clients'
+      fullPath: '/superadmin/clients'
+      preLoaderRoute: typeof SuperadminClientsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/commissions': {
+      id: '/superadmin/commissions'
+      path: '/commissions'
+      fullPath: '/superadmin/commissions'
+      preLoaderRoute: typeof SuperadminCommissionsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/company-master': {
+      id: '/superadmin/company-master'
+      path: '/company-master'
+      fullPath: '/superadmin/company-master'
+      preLoaderRoute: typeof SuperadminCompanyMasterRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/dashboard': {
+      id: '/superadmin/dashboard'
+      path: '/dashboard'
+      fullPath: '/superadmin/dashboard'
+      preLoaderRoute: typeof SuperadminDashboardRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/demo-requests': {
+      id: '/superadmin/demo-requests'
+      path: '/demo-requests'
+      fullPath: '/superadmin/demo-requests'
+      preLoaderRoute: typeof SuperadminDemoRequestsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/dosage-forms': {
+      id: '/superadmin/dosage-forms'
+      path: '/dosage-forms'
+      fullPath: '/superadmin/dosage-forms'
+      preLoaderRoute: typeof SuperadminDosageFormsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/installations': {
+      id: '/superadmin/installations'
+      path: '/installations'
+      fullPath: '/superadmin/installations'
+      preLoaderRoute: typeof SuperadminInstallationsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/login': {
+      id: '/superadmin/login'
+      path: '/login'
+      fullPath: '/superadmin/login'
+      preLoaderRoute: typeof SuperadminLoginRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/medicine-catalogue': {
+      id: '/superadmin/medicine-catalogue'
+      path: '/medicine-catalogue'
+      fullPath: '/superadmin/medicine-catalogue'
+      preLoaderRoute: typeof SuperadminMedicineCatalogueRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/medicine-requests': {
+      id: '/superadmin/medicine-requests'
+      path: '/medicine-requests'
+      fullPath: '/superadmin/medicine-requests'
+      preLoaderRoute: typeof SuperadminMedicineRequestsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/medicine-search': {
+      id: '/superadmin/medicine-search'
+      path: '/medicine-search'
+      fullPath: '/superadmin/medicine-search'
+      preLoaderRoute: typeof SuperadminMedicineSearchRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/medicine-types': {
+      id: '/superadmin/medicine-types'
+      path: '/medicine-types'
+      fullPath: '/superadmin/medicine-types'
+      preLoaderRoute: typeof SuperadminMedicineTypesRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/notifications': {
+      id: '/superadmin/notifications'
+      path: '/notifications'
+      fullPath: '/superadmin/notifications'
+      preLoaderRoute: typeof SuperadminNotificationsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/plans': {
+      id: '/superadmin/plans'
+      path: '/plans'
+      fullPath: '/superadmin/plans'
+      preLoaderRoute: typeof SuperadminPlansRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/referral-partners': {
+      id: '/superadmin/referral-partners'
+      path: '/referral-partners'
+      fullPath: '/superadmin/referral-partners'
+      preLoaderRoute: typeof SuperadminReferralPartnersRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/reports': {
+      id: '/superadmin/reports'
+      path: '/reports'
+      fullPath: '/superadmin/reports'
+      preLoaderRoute: typeof SuperadminReportsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/settings': {
+      id: '/superadmin/settings'
+      path: '/settings'
+      fullPath: '/superadmin/settings'
+      preLoaderRoute: typeof SuperadminSettingsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/strength-units': {
+      id: '/superadmin/strength-units'
+      path: '/strength-units'
+      fullPath: '/superadmin/strength-units'
+      preLoaderRoute: typeof SuperadminStrengthUnitsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/subscriptions': {
+      id: '/superadmin/subscriptions'
+      path: '/subscriptions'
+      fullPath: '/superadmin/subscriptions'
+      preLoaderRoute: typeof SuperadminSubscriptionsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/superadmin/withdrawals': {
+      id: '/superadmin/withdrawals'
+      path: '/withdrawals'
+      fullPath: '/superadmin/withdrawals'
+      preLoaderRoute: typeof SuperadminWithdrawalsRouteImport
+      parentRoute: typeof SuperadminRouteRoute
+    }
+    '/_app/medicines_/data-entry': {
+      id: '/_app/medicines_/data-entry'
+      path: '/medicines/data-entry'
+      fullPath: '/medicines/data-entry'
+      preLoaderRoute: typeof AppMedicinesDataEntryRouteImport
+      parentRoute: typeof AppRoute
+    }
   }
 }
+
+interface PartnerRouteRouteChildren {
+  PartnerDashboardRoute: typeof PartnerDashboardRoute
+  PartnerEarningsRoute: typeof PartnerEarningsRoute
+  PartnerLoginRoute: typeof PartnerLoginRoute
+  PartnerPayoutsRoute: typeof PartnerPayoutsRoute
+  PartnerProfileRoute: typeof PartnerProfileRoute
+  PartnerRegisterShopRoute: typeof PartnerRegisterShopRoute
+  PartnerResetRequestRoute: typeof PartnerResetRequestRoute
+  PartnerSetPasswordRoute: typeof PartnerSetPasswordRoute
+  PartnerShopsRoute: typeof PartnerShopsRoute
+  PartnerSupportRoute: typeof PartnerSupportRoute
+  PartnerTermsRoute: typeof PartnerTermsRoute
+  PartnerIndexRoute: typeof PartnerIndexRoute
+}
+
+const PartnerRouteRouteChildren: PartnerRouteRouteChildren = {
+  PartnerDashboardRoute: PartnerDashboardRoute,
+  PartnerEarningsRoute: PartnerEarningsRoute,
+  PartnerLoginRoute: PartnerLoginRoute,
+  PartnerPayoutsRoute: PartnerPayoutsRoute,
+  PartnerProfileRoute: PartnerProfileRoute,
+  PartnerRegisterShopRoute: PartnerRegisterShopRoute,
+  PartnerResetRequestRoute: PartnerResetRequestRoute,
+  PartnerSetPasswordRoute: PartnerSetPasswordRoute,
+  PartnerShopsRoute: PartnerShopsRoute,
+  PartnerSupportRoute: PartnerSupportRoute,
+  PartnerTermsRoute: PartnerTermsRoute,
+  PartnerIndexRoute: PartnerIndexRoute,
+}
+
+const PartnerRouteRouteWithChildren = PartnerRouteRoute._addFileChildren(
+  PartnerRouteRouteChildren,
+)
+
+interface SuperadminRouteRouteChildren {
+  SuperadminAuditLogsRoute: typeof SuperadminAuditLogsRoute
+  SuperadminClientsRoute: typeof SuperadminClientsRoute
+  SuperadminCommissionsRoute: typeof SuperadminCommissionsRoute
+  SuperadminCompanyMasterRoute: typeof SuperadminCompanyMasterRoute
+  SuperadminDashboardRoute: typeof SuperadminDashboardRoute
+  SuperadminDemoRequestsRoute: typeof SuperadminDemoRequestsRoute
+  SuperadminDosageFormsRoute: typeof SuperadminDosageFormsRoute
+  SuperadminInstallationsRoute: typeof SuperadminInstallationsRoute
+  SuperadminLoginRoute: typeof SuperadminLoginRoute
+  SuperadminMedicineCatalogueRoute: typeof SuperadminMedicineCatalogueRoute
+  SuperadminMedicineRequestsRoute: typeof SuperadminMedicineRequestsRoute
+  SuperadminMedicineSearchRoute: typeof SuperadminMedicineSearchRoute
+  SuperadminMedicineTypesRoute: typeof SuperadminMedicineTypesRoute
+  SuperadminNotificationsRoute: typeof SuperadminNotificationsRoute
+  SuperadminPlansRoute: typeof SuperadminPlansRoute
+  SuperadminReferralPartnersRoute: typeof SuperadminReferralPartnersRoute
+  SuperadminReportsRoute: typeof SuperadminReportsRoute
+  SuperadminSettingsRoute: typeof SuperadminSettingsRoute
+  SuperadminStrengthUnitsRoute: typeof SuperadminStrengthUnitsRoute
+  SuperadminSubscriptionsRoute: typeof SuperadminSubscriptionsRoute
+  SuperadminWithdrawalsRoute: typeof SuperadminWithdrawalsRoute
+  SuperadminIndexRoute: typeof SuperadminIndexRoute
+}
+
+const SuperadminRouteRouteChildren: SuperadminRouteRouteChildren = {
+  SuperadminAuditLogsRoute: SuperadminAuditLogsRoute,
+  SuperadminClientsRoute: SuperadminClientsRoute,
+  SuperadminCommissionsRoute: SuperadminCommissionsRoute,
+  SuperadminCompanyMasterRoute: SuperadminCompanyMasterRoute,
+  SuperadminDashboardRoute: SuperadminDashboardRoute,
+  SuperadminDemoRequestsRoute: SuperadminDemoRequestsRoute,
+  SuperadminDosageFormsRoute: SuperadminDosageFormsRoute,
+  SuperadminInstallationsRoute: SuperadminInstallationsRoute,
+  SuperadminLoginRoute: SuperadminLoginRoute,
+  SuperadminMedicineCatalogueRoute: SuperadminMedicineCatalogueRoute,
+  SuperadminMedicineRequestsRoute: SuperadminMedicineRequestsRoute,
+  SuperadminMedicineSearchRoute: SuperadminMedicineSearchRoute,
+  SuperadminMedicineTypesRoute: SuperadminMedicineTypesRoute,
+  SuperadminNotificationsRoute: SuperadminNotificationsRoute,
+  SuperadminPlansRoute: SuperadminPlansRoute,
+  SuperadminReferralPartnersRoute: SuperadminReferralPartnersRoute,
+  SuperadminReportsRoute: SuperadminReportsRoute,
+  SuperadminSettingsRoute: SuperadminSettingsRoute,
+  SuperadminStrengthUnitsRoute: SuperadminStrengthUnitsRoute,
+  SuperadminSubscriptionsRoute: SuperadminSubscriptionsRoute,
+  SuperadminWithdrawalsRoute: SuperadminWithdrawalsRoute,
+  SuperadminIndexRoute: SuperadminIndexRoute,
+}
+
+const SuperadminRouteRouteWithChildren = SuperadminRouteRoute._addFileChildren(
+  SuperadminRouteRouteChildren,
+)
 
 interface AppRouteChildren {
   AppAccountsRoute: typeof AppAccountsRoute
@@ -579,6 +1409,7 @@ interface AppRouteChildren {
   AppHelpRoute: typeof AppHelpRoute
   AppInventoryRoute: typeof AppInventoryRoute
   AppLoansRoute: typeof AppLoansRoute
+  AppMedicineSearchRoute: typeof AppMedicineSearchRoute
   AppMedicinesRoute: typeof AppMedicinesRoute
   AppPaymentsRoute: typeof AppPaymentsRoute
   AppPurchaseRoute: typeof AppPurchaseRoute
@@ -589,8 +1420,11 @@ interface AppRouteChildren {
   AppSalesRoute: typeof AppSalesRoute
   AppSalesReturnsRoute: typeof AppSalesReturnsRoute
   AppSettingsRoute: typeof AppSettingsRoute
+  AppStockAdjustmentsRoute: typeof AppStockAdjustmentsRoute
+  AppStockAuditHistoryRoute: typeof AppStockAuditHistoryRoute
   AppSuppliersRoute: typeof AppSuppliersRoute
   AppIndexRoute: typeof AppIndexRoute
+  AppMedicinesDataEntryRoute: typeof AppMedicinesDataEntryRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
@@ -606,6 +1440,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppHelpRoute: AppHelpRoute,
   AppInventoryRoute: AppInventoryRoute,
   AppLoansRoute: AppLoansRoute,
+  AppMedicineSearchRoute: AppMedicineSearchRoute,
   AppMedicinesRoute: AppMedicinesRoute,
   AppPaymentsRoute: AppPaymentsRoute,
   AppPurchaseRoute: AppPurchaseRoute,
@@ -616,17 +1451,21 @@ const AppRouteChildren: AppRouteChildren = {
   AppSalesRoute: AppSalesRoute,
   AppSalesReturnsRoute: AppSalesReturnsRoute,
   AppSettingsRoute: AppSettingsRoute,
+  AppStockAdjustmentsRoute: AppStockAdjustmentsRoute,
+  AppStockAuditHistoryRoute: AppStockAuditHistoryRoute,
   AppSuppliersRoute: AppSuppliersRoute,
   AppIndexRoute: AppIndexRoute,
+  AppMedicinesDataEntryRoute: AppMedicinesDataEntryRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
+  PartnerRouteRoute: PartnerRouteRouteWithChildren,
+  SuperadminRouteRoute: SuperadminRouteRouteWithChildren,
   AppRoute: AppRouteWithChildren,
   LoginRoute: LoginRoute,
   MedicineLookupRoute: MedicineLookupRoute,
-  SuperadminRoute: SuperadminRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

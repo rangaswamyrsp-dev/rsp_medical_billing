@@ -9,11 +9,77 @@
 import { supabase } from "@/lib/supabase";
 import type { Medicine } from "@/data/medicines";
 
-export type StorageMode = "box_wise" | "rack_only";
+export type StorageMode = "rack_box" | "box_wise" | "box_only" | "rack_only";
 export type CapacityMode = "items_count" | "packs" | "units" | "unlimited";
 export type BrandedGenericFilter = "all" | "branded" | "generic";
-export type ReservedPlacement = "end" | "beginning";
+export type ReservedPlacement = "end" | "beginning" | "middle" | "custom";
 export type BoxStatus = "available" | "occupied" | "full" | "reserved";
+
+export function isBoxRequired(mode?: StorageMode | string): boolean {
+  return mode === "rack_box" || mode === "box_wise" || mode === "box_only";
+}
+
+export function isRackRequired(mode?: StorageMode | string): boolean {
+  return mode === "rack_box" || mode === "box_wise" || mode === "rack_only";
+}
+
+export function formatStorageLocation(
+  m?: { rack?: string | null; box_no?: string | null; type?: string | null; [key: string]: any },
+  mode?: StorageMode | string,
+  rules?: StorageRule[]
+): string {
+  if (!m) return "-";
+  const r = (m.rack || "").trim();
+  let b = (m.box_no || "").trim();
+  if (b.toUpperCase() === "BRANDED" || b.toUpperCase() === "GENERIC") b = "";
+
+  // 1. If explicit mode is provided
+  if (mode === "box_only") {
+    return b || "-";
+  }
+  if (mode === "rack_only") {
+    return r || "-";
+  }
+  if (mode === "rack_box" || mode === "box_wise") {
+    if (r && b) return `${r} - ${b}`;
+    if (r) return r;
+    if (b) return b;
+    return "-";
+  }
+
+  // 2. If storage rules are provided, look up the configured mode for this medicine
+  if (rules && rules.length > 0) {
+    const { rule } = findMatchingStorageRule(
+      {
+        ...m,
+        rack: r || undefined,
+        box_no: b || undefined,
+        type: m.type || undefined,
+      },
+      rules
+    );
+    if (rule) {
+      if (rule.storage_mode === "box_only") {
+        return b || "-";
+      }
+      if (rule.storage_mode === "rack_only") {
+        return r || "-";
+      }
+      if (rule.storage_mode === "rack_box" || rule.storage_mode === "box_wise") {
+        if (r && b) return `${r} - ${b}`;
+        if (r) return r;
+        if (b) return b;
+        return "-";
+      }
+    }
+  }
+
+  // 3. Automatic clean presentation based on populated fields without dangling hyphens
+  if (!r && b) return b;
+  if (r && !b) return r;
+  if (r && b) return `${r} - ${b}`;
+  return "-";
+}
 
 export interface StorageRule {
   id: string;
@@ -31,26 +97,31 @@ export interface StorageRule {
   categories: string[];     // ["Antibiotic", "Analgesic"] or ["ALL"]
   classification: BrandedGenericFilter; // "all" | "branded" | "generic"
 
-  // Rack Configuration
-  rack_prefix: string;          // e.g. "R" or "R-TAB"
+  // Rack Configuration (used if rack_box or rack_only)
+  rack_prefix: string;          // e.g. "R" or "R-TAB" or "R-SYR"
   starting_rack_number: number; // e.g. 1 -> R01
   rack_count: number;           // e.g. 5
   allow_additional_racks: boolean;
   rack_pad: number;             // e.g. 2 -> R01
 
-  // Box Configuration (only used if storage_mode === "box_wise")
-  box_prefix: string;           // e.g. "B"
-  box_pad: number;              // e.g. 3 -> B001
-  usable_boxes_per_rack: number;// e.g. 20
+  // Box Configuration (used if rack_box or box_only)
+  box_prefix: string;           // e.g. "B", "BOX", "Box-", or ""
+  starting_box_number?: number; // e.g. 1
+  box_pad: number;              // e.g. 1 (Box-1) or 3 (B001)
+  usable_boxes_per_rack: number;// e.g. 20 (or total usable boxes in box_only mode)
+  total_boxes?: number;         // e.g. 50 (in box_only mode)
+  ending_box_number?: number;   // e.g. 149 (configurable ending box number)
+  box_numbering_strategy?: "per_rack" | "sequential"; // reset per rack vs continue across racks
 
   // Capacity Limits
   capacity_mode: CapacityMode;
-  capacity_limit: number;       // e.g. 1 item per box, or 50 units
+  capacity_limit: number;       // e.g. 6 items per box
 
   // Reserved Empty Position Configuration
   reserved_positions_enabled: boolean;
   reserved_positions_per_rack: number; // e.g. 1
-  reserved_placement: ReservedPlacement; // "end" | "beginning"
+  reserved_placement: ReservedPlacement; // "end" | "beginning" | "middle" | "custom"
+  reserved_box_numbers?: number[];     // explicit box numbers to keep empty, e.g. [21, 23, 24]
 
   // Automation & Override
   auto_assignment_enabled: boolean;
@@ -140,11 +211,11 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
   {
     id: "RULE-TAB",
     tenant_id: "",
-    name: "Tablets Storage (Box-wise)",
-    description: "Standard box-wise storage for all tablet medications (20 boxes/rack, pos 21 reserved).",
+    name: "Tablets Storage (Rack + Box)",
+    description: "Standard rack and box storage for tablet medications (20 boxes/rack, 6 items/box).",
     priority: 1,
     status: "active",
-    storage_mode: "box_wise",
+    storage_mode: "rack_box",
     medicine_types: ["Tablet", "Tablets", "TAB", "Tabs"],
     companies: ["ALL"],
     manufacturers: ["ALL"],
@@ -156,13 +227,49 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
     allow_additional_racks: true,
     rack_pad: 2,
     box_prefix: "B",
+    starting_box_number: 1,
     box_pad: 3,
     usable_boxes_per_rack: 20,
+    box_numbering_strategy: "per_rack",
     capacity_mode: "items_count",
     capacity_limit: 6, // 6 items per box
     reserved_positions_enabled: true,
     reserved_positions_per_rack: 1,
     reserved_placement: "end",
+    reserved_box_numbers: [21],
+    auto_assignment_enabled: true,
+    manual_override_enabled: true,
+  },
+  {
+    id: "RULE-CAP",
+    tenant_id: "",
+    name: "Capsules (Box-only)",
+    description: "Sequential numbered box storage (Box-1 to Box-50) with reserved empty separation boxes [21, 23, 24].",
+    priority: 2,
+    status: "active",
+    storage_mode: "box_only",
+    medicine_types: ["Capsule", "Capsules", "CAP", "Caps"],
+    companies: ["ALL"],
+    manufacturers: ["ALL"],
+    categories: ["ALL"],
+    classification: "all",
+    rack_prefix: "",
+    starting_rack_number: 1,
+    rack_count: 1,
+    allow_additional_racks: false,
+    rack_pad: 1,
+    box_prefix: "Box-",
+    starting_box_number: 1,
+    box_pad: 1,
+    usable_boxes_per_rack: 50,
+    total_boxes: 50,
+    box_numbering_strategy: "sequential",
+    capacity_mode: "items_count",
+    capacity_limit: 6,
+    reserved_positions_enabled: true,
+    reserved_positions_per_rack: 3,
+    reserved_placement: "custom",
+    reserved_box_numbers: [21, 23, 24],
     auto_assignment_enabled: true,
     manual_override_enabled: true,
   },
@@ -171,10 +278,10 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
     tenant_id: "",
     name: "Syrups & Liquids (Rack-only)",
     description: "Dedicated shelf/rack-only storage for bottled syrups and liquid suspensions.",
-    priority: 2,
+    priority: 3,
     status: "active",
     storage_mode: "rack_only",
-    medicine_types: ["Syrup", "Liquid", "Suspension", "Drops"],
+    medicine_types: ["Syrup", "Liquid", "Suspension"],
     companies: ["ALL"],
     manufacturers: ["ALL"],
     categories: ["ALL"],
@@ -184,9 +291,12 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
     rack_count: 3,
     allow_additional_racks: true,
     rack_pad: 2,
-    box_prefix: "B",
-    box_pad: 3,
+    box_prefix: "",
+    starting_box_number: 1,
+    box_pad: 1,
     usable_boxes_per_rack: 0,
+    total_boxes: 0,
+    box_numbering_strategy: "per_rack",
     capacity_mode: "unlimited",
     capacity_limit: 0,
     reserved_positions_enabled: false,
@@ -196,28 +306,30 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
     manual_override_enabled: true,
   },
   {
-    id: "RULE-CAP",
+    id: "RULE-INJ",
     tenant_id: "",
-    name: "Capsules & Injections (Box-wise)",
-    description: "Organized box storage for blister capsules and fragile injection ampoules.",
-    priority: 3,
+    name: "Injections & Ampoules (Rack + Box)",
+    description: "Organized storage for fragile injection ampoules and vials (15 boxes/rack, 6 items/box).",
+    priority: 4,
     status: "active",
-    storage_mode: "box_wise",
-    medicine_types: ["Capsule", "Capsules", "Injection", "Vial"],
+    storage_mode: "rack_box",
+    medicine_types: ["Injection", "Vial", "Ampoule", "INJ"],
     companies: ["ALL"],
     manufacturers: ["ALL"],
     categories: ["ALL"],
     classification: "all",
-    rack_prefix: "R-CAP",
+    rack_prefix: "R-INJ",
     starting_rack_number: 1,
     rack_count: 3,
     allow_additional_racks: true,
     rack_pad: 2,
     box_prefix: "B",
+    starting_box_number: 1,
     box_pad: 3,
     usable_boxes_per_rack: 15,
+    box_numbering_strategy: "per_rack",
     capacity_mode: "items_count",
-    capacity_limit: 1,
+    capacity_limit: 6,
     reserved_positions_enabled: true,
     reserved_positions_per_rack: 1,
     reserved_placement: "end",
@@ -227,12 +339,12 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
   {
     id: "RULE-GEN",
     tenant_id: "",
-    name: "General & Ointments (Rack-only)",
-    description: "Open rack placement for topical ointments, creams, powders, and general medical supplies.",
-    priority: 4,
+    name: "Creams & Ointments (Rack-only)",
+    description: "Open shelf placement for topical ointments, creams, powders, and general medical supplies.",
+    priority: 5,
     status: "active",
     storage_mode: "rack_only",
-    medicine_types: ["Ointment", "Cream", "Powder", "General"],
+    medicine_types: ["Ointment", "Cream", "Powder", "Gel", "General"],
     companies: ["ALL"],
     manufacturers: ["ALL"],
     categories: ["ALL"],
@@ -242,11 +354,46 @@ export const DEFAULT_STORAGE_RULES: StorageRule[] = [
     rack_count: 2,
     allow_additional_racks: true,
     rack_pad: 2,
-    box_prefix: "B",
-    box_pad: 3,
+    box_prefix: "",
+    starting_box_number: 1,
+    box_pad: 1,
     usable_boxes_per_rack: 0,
+    total_boxes: 0,
+    box_numbering_strategy: "per_rack",
     capacity_mode: "unlimited",
     capacity_limit: 0,
+    reserved_positions_enabled: false,
+    reserved_positions_per_rack: 0,
+    reserved_placement: "end",
+    auto_assignment_enabled: true,
+    manual_override_enabled: true,
+  },
+  {
+    id: "RULE-DRP",
+    tenant_id: "",
+    name: "Drops (Box-only)",
+    description: "Dedicated box-only storage for eye, ear, and nasal drops (Box-1 to Box-35).",
+    priority: 6,
+    status: "active",
+    storage_mode: "box_only",
+    medicine_types: ["Drops", "Drop", "Eye Drop", "Ear Drop"],
+    companies: ["ALL"],
+    manufacturers: ["ALL"],
+    categories: ["ALL"],
+    classification: "all",
+    rack_prefix: "",
+    starting_rack_number: 1,
+    rack_count: 1,
+    allow_additional_racks: false,
+    rack_pad: 1,
+    box_prefix: "Box-",
+    starting_box_number: 1,
+    box_pad: 1,
+    usable_boxes_per_rack: 35,
+    total_boxes: 35,
+    box_numbering_strategy: "sequential",
+    capacity_mode: "items_count",
+    capacity_limit: 6,
     reserved_positions_enabled: false,
     reserved_positions_per_rack: 0,
     reserved_placement: "end",
@@ -375,14 +522,16 @@ export function isMedicineEligibleForAutoStorage(
 
 // ── Rack Layout Generator ─────────────────────────────────────────────────────
 
-export function formatRackCodeFromRule(rule: StorageRule, rackNum: number): string {
+export function formatRackCodeFromRule(rule: Partial<StorageRule>, rackNum: number): string {
   const numStr = String(rackNum).padStart(rule.rack_pad || 2, "0");
   return `${rule.rack_prefix || "R"}${numStr}`;
 }
 
-export function formatBoxCodeFromRule(rule: StorageRule, boxNum: number): string {
-  const numStr = String(boxNum).padStart(rule.box_pad || 3, "0");
-  return `${rule.box_prefix || "B"}${numStr}`;
+export function formatBoxCodeFromRule(rule: Partial<StorageRule>, boxNum: number): string {
+  const pad = Math.max(1, rule.box_pad ?? (rule.box_prefix?.startsWith("Box") ? 1 : 3));
+  const numStr = String(boxNum).padStart(pad, "0");
+  const prefix = rule.box_prefix !== undefined ? rule.box_prefix : "B";
+  return `${prefix}${numStr}`;
 }
 
 export function generateRuleRackLayout(
@@ -390,34 +539,45 @@ export function generateRuleRackLayout(
   medicines: Medicine[]
 ): RackLayout[] {
   const layouts: RackLayout[] = [];
-  const startNum = rule.starting_rack_number || 1;
-  const count = Math.max(1, rule.rack_count || 1);
 
   // Map medicines by rack and box
   const assignedByRack = new Map<string, Medicine[]>();
   const assignedByBox = new Map<string, Medicine[]>();
+  const assignedBoxOnly = new Map<string, Medicine[]>();
 
   for (const m of medicines) {
-    if (!m.rack) continue;
-    const rKey = m.rack.trim().toUpperCase();
-    const rList = assignedByRack.get(rKey) || [];
-    rList.push(m);
-    assignedByRack.set(rKey, rList);
+    const rKey = (m.rack || "").trim().toUpperCase();
+    const bKey = (m.box_no || "").trim().toUpperCase();
+    const hasBox = Boolean(bKey && bKey !== "BRANDED" && bKey !== "GENERIC");
 
-    if (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic") {
-      const compound = `${rKey}::${m.box_no.trim().toUpperCase()}`;
+    if (rKey) {
+      const rList = assignedByRack.get(rKey) || [];
+      rList.push(m);
+      assignedByRack.set(rKey, rList);
+    }
+
+    if (rKey && hasBox) {
+      const compound = `${rKey}::${bKey}`;
       const bList = assignedByBox.get(compound) || [];
       bList.push(m);
       assignedByBox.set(compound, bList);
+    } else if (hasBox) {
+      const bList = assignedBoxOnly.get(bKey) || [];
+      bList.push(m);
+      assignedBoxOnly.set(bKey, bList);
     }
   }
 
-  for (let r = 0; r < count; r++) {
-    const rackNumber = startNum + r;
-    const rackCode = formatRackCodeFromRule(rule, rackNumber);
-    const rackMeds = assignedByRack.get(rackCode.toUpperCase()) || [];
+  // 1. RACK ONLY MODE
+  if (rule.storage_mode === "rack_only") {
+    const startNum = rule.starting_rack_number || 1;
+    const count = Math.max(1, rule.rack_count || 1);
 
-    if (rule.storage_mode === "rack_only") {
+    for (let r = 0; r < count; r++) {
+      const rackNumber = startNum + r;
+      const rackCode = formatRackCodeFromRule(rule, rackNumber);
+      const rackMeds = assignedByRack.get(rackCode.toUpperCase()) || [];
+
       layouts.push({
         rackCode,
         rackNumber,
@@ -432,34 +592,48 @@ export function generateRuleRackLayout(
         availableCount: rackMeds.length > 0 ? 0 : 1,
         medicines: rackMeds,
       });
-      continue;
     }
+    return layouts;
+  }
 
-    // Box-wise storage
-    const usableBoxes = Math.max(1, rule.usable_boxes_per_rack || 20);
-    const reservedCount = rule.reserved_positions_enabled
-      ? Math.max(0, rule.reserved_positions_per_rack || 0)
+  // 2. BOX ONLY MODE (Single virtual container showing numbered boxes e.g. Box-1 to Box-50)
+  if (rule.storage_mode === "box_only") {
+    const totalBoxes = Math.max(1, rule.total_boxes || rule.usable_boxes_per_rack || 50);
+    const startBox = rule.starting_box_number || 1;
+    const reservedNumbers = new Set<number>(rule.reserved_box_numbers || []);
+    const reservedCountSetting = rule.reserved_positions_enabled
+      ? (rule.reserved_positions_per_rack || 0)
       : 0;
-    const totalPos = usableBoxes + reservedCount;
-    const boxPositions: BoxPosition[] = [];
 
+    const boxPositions: BoxPosition[] = [];
     let rackOccupied = 0;
     let rackAvailable = 0;
+    let totalReserved = 0;
+    const allMedsInLayout: Medicine[] = [];
 
-    for (let pos = 1; pos <= totalPos; pos++) {
+    for (let pos = 1; pos <= totalBoxes; pos++) {
+      const boxIndex = startBox + pos - 1;
       let isReserved = false;
-      if (rule.reserved_positions_enabled && reservedCount > 0) {
-        if (rule.reserved_placement === "beginning") {
-          isReserved = pos <= reservedCount;
-        } else {
-          isReserved = pos > usableBoxes;
+
+      if (rule.reserved_positions_enabled) {
+        if (reservedNumbers.size > 0) {
+          isReserved = reservedNumbers.has(boxIndex);
+        } else if (reservedCountSetting > 0) {
+          if (rule.reserved_placement === "beginning") {
+            isReserved = pos <= reservedCountSetting;
+          } else if (rule.reserved_placement === "end") {
+            isReserved = pos > totalBoxes - reservedCountSetting;
+          }
         }
       }
 
+      const boxCode = formatBoxCodeFromRule(rule, boxIndex);
+
       if (isReserved) {
+        totalReserved++;
         boxPositions.push({
-          rackCode,
-          boxCode: `POS-${String(pos).padStart(3, "0")}`,
+          rackCode: "",
+          boxCode,
           positionNumber: pos,
           isReserved: true,
           status: "reserved",
@@ -470,20 +644,128 @@ export function generateRuleRackLayout(
         continue;
       }
 
-      // Usable Box
-      const boxIndex = rule.reserved_placement === "beginning" ? pos - reservedCount : pos;
+      // Check medicines stored in this box
+      const boxMeds = assignedBoxOnly.get(boxCode.toUpperCase()) || assignedByBox.get(`::${boxCode.toUpperCase()}`) || [];
+      allMedsInLayout.push(...boxMeds);
+      const distinctCount = boxMeds.length;
+      const totalUnits = boxMeds.reduce((acc, curr) => acc + (Number(curr.stock) || 0), 0);
+      const capLimit = rule.capacity_limit || 6;
+
+      let status: BoxStatus = "available";
+      if (distinctCount > 0) {
+        if (rule.capacity_mode === "items_count" && capLimit > 0) {
+          status = distinctCount >= capLimit ? "full" : "occupied";
+        } else if (rule.capacity_mode === "units" && capLimit > 0) {
+          status = totalUnits >= capLimit ? "full" : "occupied";
+        } else {
+          status = "occupied";
+        }
+      }
+
+      if (status === "available") rackAvailable++;
+      else rackOccupied++;
+
+      boxPositions.push({
+        rackCode: "",
+        boxCode,
+        positionNumber: pos,
+        isReserved: false,
+        status,
+        medicines: boxMeds,
+        distinctItemsCount: distinctCount,
+        totalStockUnits: totalUnits,
+      });
+    }
+
+    layouts.push({
+      rackCode: rule.name || "Box Storage",
+      rackNumber: 1,
+      ruleId: rule.id,
+      ruleName: rule.name,
+      storageMode: "box_only",
+      boxes: boxPositions,
+      totalPositions: totalBoxes,
+      usableBoxesCount: totalBoxes - totalReserved,
+      reservedCount: totalReserved,
+      occupiedCount: rackOccupied,
+      availableCount: rackAvailable,
+      medicines: allMedsInLayout,
+    });
+
+    return layouts;
+  }
+
+  // 3. RACK + BOX MODE (or legacy "box_wise")
+  const startNum = rule.starting_rack_number || 1;
+  const count = Math.max(1, rule.rack_count || 1);
+  const usableBoxes = Math.max(1, rule.usable_boxes_per_rack || 20);
+  const reservedNumbers = new Set<number>(rule.reserved_box_numbers || []);
+  const reservedCount = rule.reserved_positions_enabled
+    ? Math.max(0, rule.reserved_positions_per_rack || 0)
+    : 0;
+  const totalPos = usableBoxes + (reservedNumbers.size > 0 ? 0 : reservedCount);
+
+  for (let r = 0; r < count; r++) {
+    const rackNumber = startNum + r;
+    const rackCode = formatRackCodeFromRule(rule, rackNumber);
+    const rackMeds = assignedByRack.get(rackCode.toUpperCase()) || [];
+    const boxPositions: BoxPosition[] = [];
+
+    let rackOccupied = 0;
+    let rackAvailable = 0;
+    let rackReserved = 0;
+
+    for (let pos = 1; pos <= totalPos; pos++) {
+      // Determine physical box index
+      let boxIndex: number;
+      if (rule.box_numbering_strategy === "sequential") {
+        boxIndex = (rule.starting_box_number || 1) + (r * usableBoxes) + (pos - 1);
+      } else {
+        boxIndex = (rule.starting_box_number || 1) + (pos - 1);
+      }
+
+      let isReserved = false;
+      if (rule.reserved_positions_enabled) {
+        if (reservedNumbers.size > 0) {
+          isReserved = reservedNumbers.has(boxIndex);
+        } else if (reservedCount > 0) {
+          if (rule.reserved_placement === "beginning") {
+            isReserved = pos <= reservedCount;
+          } else {
+            isReserved = pos > usableBoxes;
+          }
+        }
+      }
+
       const boxCode = formatBoxCodeFromRule(rule, boxIndex);
+
+      if (isReserved) {
+        rackReserved++;
+        boxPositions.push({
+          rackCode,
+          boxCode,
+          positionNumber: pos,
+          isReserved: true,
+          status: "reserved",
+          medicines: [],
+          distinctItemsCount: 0,
+          totalStockUnits: 0,
+        });
+        continue;
+      }
+
       const compoundKey = `${rackCode.toUpperCase()}::${boxCode.toUpperCase()}`;
       const boxMeds = assignedByBox.get(compoundKey) || [];
       const distinctCount = boxMeds.length;
       const totalUnits = boxMeds.reduce((acc, curr) => acc + (Number(curr.stock) || 0), 0);
+      const capLimit = rule.capacity_limit || 6;
 
       let status: BoxStatus = "available";
       if (distinctCount > 0) {
-        if (rule.capacity_mode === "items_count" && rule.capacity_limit > 0) {
-          status = distinctCount >= rule.capacity_limit ? "full" : "occupied";
-        } else if (rule.capacity_mode === "units" && rule.capacity_limit > 0) {
-          status = totalUnits >= rule.capacity_limit ? "full" : "occupied";
+        if (rule.capacity_mode === "items_count" && capLimit > 0) {
+          status = distinctCount >= capLimit ? "full" : "occupied";
+        } else if (rule.capacity_mode === "units" && capLimit > 0) {
+          status = totalUnits >= capLimit ? "full" : "occupied";
         } else {
           status = "occupied";
         }
@@ -509,11 +791,11 @@ export function generateRuleRackLayout(
       rackNumber,
       ruleId: rule.id,
       ruleName: rule.name,
-      storageMode: "box_wise",
+      storageMode: rule.storage_mode,
       boxes: boxPositions,
       totalPositions: totalPos,
-      usableBoxesCount: usableBoxes,
-      reservedCount,
+      usableBoxesCount: totalPos - rackReserved,
+      reservedCount: rackReserved,
       occupiedCount: rackOccupied,
       availableCount: rackAvailable,
       medicines: rackMeds,
@@ -547,7 +829,11 @@ export function calculateStorageOverview(
   let full = 0;
 
   for (const r of allLayouts) {
-    if (r.storageMode === "box_wise") {
+    if (r.storageMode === "rack_only") {
+      totalUsable += 1;
+      if (r.occupiedCount > 0) occupied += 1;
+      else available += 1;
+    } else {
       totalUsable += r.usableBoxesCount;
       totalReserved += r.reservedCount;
       for (const b of r.boxes) {
@@ -556,10 +842,6 @@ export function calculateStorageOverview(
         else if (b.status === "full") { occupied++; full++; }
         else { occupied++; }
       }
-    } else {
-      totalUsable += 1;
-      if (r.occupiedCount > 0) occupied += 1;
-      else available += 1;
     }
   }
 
@@ -603,7 +885,6 @@ export function resolveSmartStorageLocation(
   let { rule } = findMatchingStorageRule(med, rules);
 
   if (!rule) {
-    // If no specific rule matched, fallback to first active rule (e.g. general/tablet storage)
     const activeRules = rules.filter((r) => r.status === "active").sort((a, b) => (a.priority || 99) - (b.priority || 99));
     if (activeRules.length > 0) {
       rule = activeRules[0];
@@ -620,21 +901,22 @@ export function resolveSmartStorageLocation(
 
   const layouts = generateRuleRackLayout(rule, medicines);
 
+  // 1. RACK ONLY MODE
   if (rule.storage_mode === "rack_only") {
-    // Find first rack under this rule
     for (const layout of layouts) {
       return {
         rack: layout.rackCode,
+        box_no: "",
         ruleName: rule.name,
         note: `Assigned to shelf ${layout.rackCode} (Rack-only mode)`,
       };
     }
-    // Additional rack if permitted
     if (rule.allow_additional_racks) {
       const nextNum = (rule.starting_rack_number || 1) + layouts.length;
       const nextRack = formatRackCodeFromRule(rule, nextNum);
       return {
         rack: nextRack,
+        box_no: "",
         ruleName: rule.name,
         note: `Created & assigned to ${nextRack}`,
       };
@@ -642,18 +924,40 @@ export function resolveSmartStorageLocation(
     return null;
   }
 
-  // Box-wise assignment: check existing occupied boxes with remaining capacity
-  if (rule.capacity_mode === "items_count" && rule.capacity_limit > 1) {
+  // 2. BOX ONLY MODE
+  if (rule.storage_mode === "box_only") {
+    const capLimit = rule.capacity_limit || 6;
+    for (const layout of layouts) {
+      // First check existing occupied non-reserved boxes with remaining space
+      if (capLimit > 1) {
+        for (const box of layout.boxes) {
+          if (!box.isReserved && box.status === "occupied" && box.distinctItemsCount < capLimit) {
+            return { rack: "", box_no: box.boxCode, ruleName: rule.name };
+          }
+        }
+      }
+      // Then check completely available non-reserved boxes
+      for (const box of layout.boxes) {
+        if (!box.isReserved && box.status === "available") {
+          return { rack: "", box_no: box.boxCode, ruleName: rule.name };
+        }
+      }
+    }
+    return null;
+  }
+
+  // 3. RACK + BOX MODE
+  const capLimit = rule.capacity_limit || 6;
+  if (capLimit > 1) {
     for (const layout of layouts) {
       for (const box of layout.boxes) {
-        if (!box.isReserved && box.status === "occupied" && box.distinctItemsCount < rule.capacity_limit) {
+        if (!box.isReserved && box.status === "occupied" && box.distinctItemsCount < capLimit) {
           return { rack: box.rackCode, box_no: box.boxCode, ruleName: rule.name };
         }
       }
     }
   }
 
-  // Find first completely available box
   for (const layout of layouts) {
     for (const box of layout.boxes) {
       if (!box.isReserved && box.status === "available") {
@@ -662,16 +966,16 @@ export function resolveSmartStorageLocation(
     }
   }
 
-  // If full and additional racks allowed
+  // If all boxes full and additional racks allowed
   if (rule.allow_additional_racks) {
     const nextNum = (rule.starting_rack_number || 1) + layouts.length;
     const nextRack = formatRackCodeFromRule(rule, nextNum);
-    const firstBox = formatBoxCodeFromRule(rule, 1);
+    const firstBox = formatBoxCodeFromRule(rule, rule.starting_box_number || 1);
     return {
       rack: nextRack,
       box_no: firstBox,
       ruleName: rule.name,
-      note: `Capacity full: Auto-expanded to new rack ${nextRack}`,
+      note: `Auto-expanded to new rack ${nextRack}`,
     };
   }
 
@@ -842,6 +1146,16 @@ export async function sb_saveStorageRule(
 
     if (error) {
       console.warn("Supabase upsert storage_rules warning:", error.message);
+      // Fallback: If newer columns (e.g. reserved_box_numbers) don't exist yet on Supabase table, sanitize and save
+      if (error.message?.includes("column") || error.code === "PGRST204") {
+        const basePayload: any = { ...toSave };
+        delete basePayload.starting_box_number;
+        delete basePayload.box_numbering_strategy;
+        delete basePayload.reserved_box_numbers;
+        delete basePayload.total_boxes;
+        delete basePayload.ending_box_number;
+        await supabase.from("storage_rules").upsert(basePayload, { onConflict: "id" });
+      }
     }
   } catch (err) {
     console.warn("Supabase upsert storage_rules exception:", err);
@@ -995,58 +1309,165 @@ export async function sb_logStorageMovement(
 }
 
 
-// ── Batch Storage Location Allocator (6 items per box, 19 usable boxes/rack) ──
+// ── Batch Storage Location Allocator (Storage Mode & Rule Aware) ─────────────
+
+interface RuleAllocTracker {
+  rule: StorageRule;
+  currentRack: number;
+  currentBox: number;
+  usableBoxesPerRack: number;
+  capacityPerBox: number;
+  reservedSet: Set<number>;
+}
 
 export function allocateStorageLocationsBatch(
-  newItems: Array<{ rack?: string; box_no?: string; [key: string]: any }>,
+  newItems: Array<{ name?: string; type?: string; rack?: string; box_no?: string; [key: string]: any }>,
   existingMedicines: Medicine[],
   itemsPerBox = 6,
-  usableBoxesPerRack = 19
+  usableBoxesPerRack = 19,
+  rules: StorageRule[] = DEFAULT_STORAGE_RULES
 ): Array<{ rack: string; box_no: string }> {
-  // Count existing items per box
+  // 1. Build occupancy counts from existing medicines
   const boxItemCounts = new Map<string, number>();
 
   for (const m of existingMedicines) {
-    if (m.rack && m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic") {
-      const key = `${m.rack.trim().toUpperCase()}::${m.box_no.trim().toUpperCase()}`;
+    const r = (m.rack || "").trim().toUpperCase();
+    const b = (m.box_no || "").trim().toUpperCase();
+    const hasBox = Boolean(b && b !== "BRANDED" && b !== "GENERIC");
+
+    if (r && hasBox) {
+      const key = `${r}::${b}`;
+      boxItemCounts.set(key, (boxItemCounts.get(key) || 0) + 1);
+    } else if (hasBox) {
+      const key = `BOX_ONLY::${b}`;
       boxItemCounts.set(key, (boxItemCounts.get(key) || 0) + 1);
     }
   }
 
-  let currentRack = 1;
-  let currentBox = 1;
+  // 2. Track allocation state per rule
+  const ruleTrackers = new Map<string, RuleAllocTracker>();
 
-  // Advance to first available position with space (< itemsPerBox)
-  const getNextAvailablePosition = (): { rackCode: string; boxCode: string } => {
-    while (true) {
-      const rCode = `R${String(currentRack).padStart(2, "0")}`;
-      const bCode = `B${String(currentBox).padStart(3, "0")}`;
-      const key = `${rCode}::${bCode}`;
-      const currentCount = boxItemCounts.get(key) || 0;
-
-      if (currentCount < itemsPerBox) {
-        boxItemCounts.set(key, currentCount + 1);
-        return { rackCode: rCode, boxCode: bCode };
+  const getTracker = (rule: StorageRule): RuleAllocTracker => {
+    const key = rule.id || rule.name || "DEFAULT";
+    if (!ruleTrackers.has(key)) {
+      const reserved = new Set<number>(
+        rule.reserved_positions_enabled ? (rule.reserved_box_numbers || []) : []
+      );
+      // If placement is 'end' and count > 0, reserve the positions after usable boxes
+      if (rule.reserved_positions_enabled && (rule.reserved_positions_per_rack || 0) > 0) {
+        const u = rule.usable_boxes_per_rack || usableBoxesPerRack;
+        const resCount = rule.reserved_positions_per_rack;
+        if (rule.reserved_placement === "end") {
+          for (let p = 1; p <= resCount; p++) reserved.add(u + p);
+        } else if (rule.reserved_placement === "beginning") {
+          for (let p = 1; p <= resCount; p++) reserved.add(p);
+        }
       }
 
-      currentBox++;
-      if (currentBox > usableBoxesPerRack) {
-        currentRack++;
-        currentBox = 1;
-      }
+      ruleTrackers.set(key, {
+        rule,
+        currentRack: rule.starting_rack_number || 1,
+        currentBox: rule.starting_box_number || 1,
+        usableBoxesPerRack: rule.usable_boxes_per_rack && rule.usable_boxes_per_rack > 0 ? rule.usable_boxes_per_rack : usableBoxesPerRack,
+        capacityPerBox: rule.capacity_limit && rule.capacity_limit > 0 ? rule.capacity_limit : itemsPerBox,
+        reservedSet: reserved,
+      });
     }
+    return ruleTrackers.get(key)!;
   };
 
+  // 3. Name-based reuse to ensure duplicate medicine batches share the exact same box
+  const assignedByName = new Map<string, { rack: string; box_no: string }>();
+
   return newItems.map((item) => {
-    if (item.rack?.trim() && item.box_no?.trim() && item.box_no !== "Branded" && item.box_no !== "Generic") {
-      const rCode = item.rack.trim().toUpperCase();
-      const bCode = item.box_no.trim().toUpperCase();
+    // If medicine already has a valid location for its data, respect it
+    const hasRack = Boolean(item.rack?.trim());
+    const hasBox = Boolean(item.box_no?.trim() && item.box_no !== "Branded" && item.box_no !== "Generic");
+
+    if (hasRack && hasBox) {
+      const rCode = item.rack!.trim().toUpperCase();
+      const bCode = item.box_no!.trim().toUpperCase();
       const key = `${rCode}::${bCode}`;
       boxItemCounts.set(key, (boxItemCounts.get(key) || 0) + 1);
       return { rack: rCode, box_no: bCode };
     }
 
-    const pos = getNextAvailablePosition();
-    return { rack: pos.rackCode, box_no: pos.boxCode };
+    // Name grouping check
+    const normName = (item.name || "").trim().toLowerCase();
+    if (normName && assignedByName.has(normName)) {
+      return assignedByName.get(normName)!;
+    }
+
+    // Find rule for this medicine
+    const { rule: matchedRule } = findMatchingStorageRule(item, rules);
+    const rule = matchedRule || rules[0] || DEFAULT_STORAGE_RULES[0];
+    const tracker = getTracker(rule);
+
+    let assignedLocation: { rack: string; box_no: string };
+
+    // Mode A: Rack Only
+    if (rule.storage_mode === "rack_only") {
+      const rackCode = formatRackCodeFromRule(rule, tracker.currentRack);
+      assignedLocation = { rack: rackCode, box_no: "" };
+    }
+    // Mode B: Box Only
+    else if (rule.storage_mode === "box_only") {
+      while (true) {
+        // Skip reserved boxes
+        if (tracker.reservedSet.has(tracker.currentBox)) {
+          tracker.currentBox++;
+          continue;
+        }
+
+        const bCode = formatBoxCodeFromRule(rule, tracker.currentBox);
+        const key = `BOX_ONLY::${bCode.toUpperCase()}`;
+        const count = boxItemCounts.get(key) || 0;
+
+        if (count < tracker.capacityPerBox) {
+          boxItemCounts.set(key, count + 1);
+          assignedLocation = { rack: "", box_no: bCode };
+          break;
+        }
+
+        tracker.currentBox++;
+      }
+    }
+    // Mode C: Rack + Box (or legacy box_wise)
+    else {
+      while (true) {
+        // Skip reserved box positions
+        if (tracker.reservedSet.has(tracker.currentBox)) {
+          tracker.currentBox++;
+          if (tracker.currentBox > tracker.usableBoxesPerRack + tracker.reservedSet.size) {
+            tracker.currentRack++;
+            tracker.currentBox = rule.starting_box_number || 1;
+          }
+          continue;
+        }
+
+        const rCode = formatRackCodeFromRule(rule, tracker.currentRack);
+        const bCode = formatBoxCodeFromRule(rule, tracker.currentBox);
+        const key = `${rCode.toUpperCase()}::${bCode.toUpperCase()}`;
+        const count = boxItemCounts.get(key) || 0;
+
+        if (count < tracker.capacityPerBox) {
+          boxItemCounts.set(key, count + 1);
+          assignedLocation = { rack: rCode, box_no: bCode };
+          break;
+        }
+
+        tracker.currentBox++;
+        if (tracker.currentBox > tracker.usableBoxesPerRack) {
+          tracker.currentRack++;
+          tracker.currentBox = rule.starting_box_number || 1;
+        }
+      }
+    }
+
+    if (normName) {
+      assignedByName.set(normName, assignedLocation);
+    }
+
+    return assignedLocation;
   });
 }

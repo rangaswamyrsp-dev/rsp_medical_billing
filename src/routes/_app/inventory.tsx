@@ -17,6 +17,7 @@ import { useTenant } from "@/lib/tenant";
 import { daysToExpiry, expiryTone } from "@/lib/expiry";
 import { exportInventoryToExcel } from "@/lib/inventory-excel";
 import { printInventoryReport } from "@/lib/inventory-print";
+import { formatStorageLocation } from "@/lib/storage-service";
 import type { Medicine } from "@/data/medicines";
 import {
   parsePackInfo,
@@ -650,6 +651,7 @@ function InventoryPage() {
 }
 
 function StockTable({ list }: { list: Medicine[] }) {
+  const storageRules = useStore((s) => s.storageRules) || [];
   return (
     <div className="overflow-x-auto rounded-md border">
       <Table className="min-w-[1250px]">
@@ -657,8 +659,8 @@ function StockTable({ list }: { list: Medicine[] }) {
           <TableRow className="bg-muted/50">
             <TableHead className="w-16">Code</TableHead>
             <TableHead className="min-w-[200px]">Medicine Name</TableHead>
-            <TableHead className="text-center w-28 whitespace-nowrap">Rack + Box No.</TableHead>
-            
+            <TableHead className="text-center w-28 whitespace-nowrap">Location</TableHead>
+
             <TableHead>MFR</TableHead>
             <TableHead>Type</TableHead>
             <TableHead>Category</TableHead>
@@ -693,7 +695,7 @@ function StockTable({ list }: { list: Medicine[] }) {
                 <TableCell className="text-center whitespace-nowrap">
                   {(m.rack || (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic")) ? (
                     <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold px-2 py-0.5 rounded border bg-muted/30">
-                      {(m.rack && m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic") ? `${m.rack}-${m.box_no}` : (m.rack || m.box_no || "-")}
+                      {formatStorageLocation(m, undefined, storageRules)}
                     </span>
                   ) : (
                     <span className="text-[11px] text-muted-foreground italic">Unassigned</span>

@@ -7,6 +7,7 @@ import {
 } from "@/lib/tenant";
 import { sb_fetchTenantByPhone } from "@/lib/tenant-supabase";
 import { reloadStore, actions } from "@/lib/store";
+import { supabase } from "@/lib/supabase";
 
 export type Role = "Admin" | "Manager" | "Cashier" | "Pharmacist";
 
@@ -18,6 +19,7 @@ export type AuthUser = {
   store: string;
   tenantId?: string;
   isMainAdmin?: boolean;
+  authUid?: string;   // Supabase Auth UID when logged in via Shop Admin Supabase Auth
 };
 
 const KEY = "rsp_auth_user";
@@ -49,6 +51,13 @@ function readEmployeesOf(t: Tenant): EmployeeRecord[] {
 
 function commit(user: AuthUser, remember: boolean): AuthUser {
   (remember ? localStorage : sessionStorage).setItem(KEY, JSON.stringify(user));
+  if (remember && typeof window !== "undefined" && window.electronAPI?.saveSession) {
+    window.electronAPI.saveSession({
+      user,
+      tenantId: user.tenantId,
+      timestamp: Date.now(),
+    }).catch(console.error);
+  }
   if (user.tenantId) {
     setActiveTenant(user.tenantId);
     reloadStore();
@@ -61,10 +70,13 @@ export async function login(usernameOrPhone: string, password: string, remember:
   const uLower = u.toLowerCase();
 
   // 1. Check Supabase public.tenants table for the shop/business owner
+  const isSentinelOrEmpty = (pwd?: string | null) => !pwd || pwd === "[AUTH_MANAGED]";
+  if (isSentinelOrEmpty(password)) return null;
+
   try {
     const { tenant, error } = await sb_fetchTenantByPhone(u);
     if (!error && tenant) {
-      if (tenant.active && tenant.admin.password === password) {
+      if (tenant.active && !isSentinelOrEmpty(tenant.admin.password) && tenant.admin.password === password) {
         upsertTenantLocally(tenant);
         seedNewTenantStore(tenant);
 
@@ -90,7 +102,7 @@ export async function login(usernameOrPhone: string, password: string, remember:
 
     // Business owner / admin login
     const isLegacyEmail = t.admin.phone === MAIN_ADMIN.phone && uLower === LEGACY_EMAIL;
-    if ((uLower === t.admin.phone.toLowerCase() || isLegacyEmail) && password === t.admin.password) {
+    if ((uLower === t.admin.phone.toLowerCase() || isLegacyEmail) && !isSentinelOrEmpty(t.admin.password) && password === t.admin.password) {
       return commit({
         id: "ADMIN", phone: t.admin.phone, name: t.admin.name,
         role: "Admin", store: t.name, tenantId: t.id, isMainAdmin: t.id === "T001" || t.storeKey === LEGACY_STORE_KEY,
@@ -123,7 +135,7 @@ function normalizeRole(r: string): Role {
 
 export function getUser(): AuthUser | null {
   if (typeof window === "undefined") return null;
-  const raw = localStorage.getItem(KEY) ?? sessionStorage.getItem(KEY);
+  const raw = sessionStorage.getItem(KEY) ?? localStorage.getItem(KEY);
   return raw ? (JSON.parse(raw) as AuthUser) : null;
 }
 
@@ -134,6 +146,97 @@ export function logout() {
   }
   localStorage.removeItem(KEY);
   sessionStorage.removeItem(KEY);
+  supabase.auth.signOut().catch(() => {});
+  if (typeof window !== "undefined" && window.electronAPI?.clearSession) {
+    window.electronAPI.clearSession().catch(console.error);
+  }
+}
+
+export async function validateUserSession(user: AuthUser): Promise<AuthUser | null> {
+  if (!user || !user.phone) return null;
+
+  // 1. If user has authUid, verify active Supabase session when online
+  if (user.authUid) {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (sessionData?.session) {
+        return user;
+      }
+    } catch {
+      // Offline fallback: proceed to offline check
+    }
+  }
+
+  // 2. Verify tenant status via Supabase backend if network is available
+  try {
+    const { tenant, error } = await sb_fetchTenantByPhone(user.phone);
+    if (!error && tenant) {
+      if (!tenant.active) return null; // Deactivated
+      upsertTenantLocally(tenant);
+      return {
+        ...user,
+        store: tenant.name,
+        tenantId: tenant.id,
+      };
+    }
+  } catch (err) {
+    console.warn("[auth] Network validation warning (offline fallback):", err);
+  }
+
+  // 3. Offline / local fallback check
+  const tenants = listTenants();
+  const matchedTenant = tenants.find((t) => t.id === user.tenantId || t.admin.phone.toLowerCase() === user.phone.toLowerCase());
+  if (matchedTenant && matchedTenant.active) {
+    if (user.id === "ADMIN" || user.authUid) return user;
+    const emp = readEmployeesOf(matchedTenant).find((e) => e.phone.trim().toLowerCase() === user.phone.toLowerCase());
+    if (emp && (emp.active ?? true)) return user;
+  }
+
+  // Default to allowing existing active store session if tenant was created
+  if (user.tenantId) {
+    return user;
+  }
+
+  return null;
+}
+
+export async function getOrRestoreSession(): Promise<AuthUser | null> {
+  if (typeof window === "undefined") return null;
+
+  // A. Check in-memory / localStorage first
+  let user = getUser();
+  if (user) {
+    if (user.tenantId) {
+      setActiveTenant(user.tenantId);
+    }
+    return user;
+  }
+
+  // B. Check Electron persistent safeStorage
+  if (window.electronAPI?.getSession) {
+    try {
+      const session = await window.electronAPI.getSession();
+      if (session && session.user) {
+        const validated = await validateUserSession(session.user);
+        if (validated) {
+          localStorage.setItem(KEY, JSON.stringify(validated));
+          if (validated.tenantId) {
+            setActiveTenant(validated.tenantId);
+            reloadStore();
+          }
+          return validated;
+        } else {
+          // Stale / revoked session
+          logout();
+          return null;
+        }
+      }
+    } catch (err) {
+      console.error("[auth] getOrRestoreSession error:", err);
+    }
+  }
+
+  return null;
 }
 
 export function updateStoredUser(patch: Partial<AuthUser>) {

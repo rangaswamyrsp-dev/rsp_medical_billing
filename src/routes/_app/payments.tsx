@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,10 +12,11 @@ import {
 } from "@/components/ui/table";
 import {
   Search, Calendar, Filter, Wallet, ArrowDownRight, IndianRupee,
-  Receipt, CreditCard, RotateCcw,
+  Receipt, CreditCard, RotateCcw, RefreshCw, AlertCircle, Loader2,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
 import { useTenant } from "@/lib/tenant";
+import { getUser } from "@/lib/auth";
 import { parsePaymentAmounts } from "@/lib/payment-utils";
 
 export const Route = createFileRoute("/_app/payments")({
@@ -108,20 +109,52 @@ function matchesDatePeriod(
 
 function PaymentsPage() {
   const tenant = useTenant();
+  const me = getUser();
   const sales = useStore((s) => s.sales);
   const salesReturns = useStore((s) => s.salesReturns);
   const loans = useStore((s) => s.loans);
+
+  const activeTenantId = (tenant?.id && tenant.id !== "T001" ? tenant.id : null) || (me?.tenantId && me.tenantId !== "T001" ? me.tenantId : null) || "";
 
   const [query, setQuery] = useState("");
   const [period, setPeriod] = useState<DatePeriod>("all");
   const [methodFilter, setMethodFilter] = useState<MethodFilter>("all");
   const [customFrom, setCustomFrom] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [customTo, setCustomTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const loadData = useCallback(async (isManual = false) => {
+    if (!activeTenantId) {
+      setLoading(false);
+      setFetchError("Shop authentication session required. Please log in to view payments.");
+      return;
+    }
+    if (isManual) setRefreshing(true);
+    else setLoading(true);
+    setFetchError(null);
+
+    try {
+      const [salesRes] = await Promise.all([
+        actions.syncSales(activeTenantId),
+        actions.syncSalesReturns(activeTenantId),
+        actions.syncLoans(activeTenantId),
+      ]);
+      if (salesRes?.error) {
+        setFetchError(salesRes.error);
+      }
+    } catch (err: any) {
+      setFetchError(err?.message || "Failed to load payment transactions.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [activeTenantId]);
 
   useEffect(() => {
-    actions.syncSales().catch(() => {});
-    actions.syncSalesReturns().catch(() => {});
-  }, []);
+    loadData();
+  }, [loadData]);
 
   // Consolidate payment records with strict tenant isolation and no double counting
   const allRecords = useMemo<PaymentRecord[]>(() => {
@@ -298,14 +331,39 @@ function PaymentsPage() {
 
   return (
     <div className="p-4 lg:p-6 space-y-4">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
-          <Wallet className="h-6 w-6 text-primary" /> Payments
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          Track received payments, collections, and credit records across all transactions.
-        </p>
+      <div className="flex items-end justify-between gap-3 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
+            <Wallet className="h-6 w-6 text-primary" /> Payments
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Track received payments, collections, and credit records across all transactions.
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => loadData(true)}
+          disabled={loading || refreshing}
+          className="h-9 gap-1.5"
+          title="Refresh payment records from database"
+        >
+          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin text-primary" : ""}`} />
+          Refresh
+        </Button>
       </div>
+
+      {fetchError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
+            <span><strong>Database Error:</strong> {fetchError}</span>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => loadData(true)} className="h-7 text-xs border-rose-300">
+            Retry
+          </Button>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -453,7 +511,17 @@ function PaymentsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filtered.map((rec) => (
+              {loading && (
+                <TableRow>
+                  <TableCell colSpan={7} className="text-center py-12 text-muted-foreground">
+                    <div className="flex items-center justify-center gap-2">
+                      <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                      <span>Loading payments from database...</span>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )}
+              {!loading && filtered.map((rec) => (
                 <TableRow key={rec.id} className={rec.sourceType === "sales_return" ? "bg-rose-50/20" : ""}>
                   <TableCell className="font-mono text-xs font-medium">
                     {rec.sourceType === "sales_return" ? (

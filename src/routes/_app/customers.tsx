@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,8 +10,10 @@ import {
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription,
 } from "@/components/ui/dialog";
-import { Plus, Search, Trash2, FileSpreadsheet, Users, Phone } from "lucide-react";
+import { Plus, Search, Trash2, FileSpreadsheet, Users, Phone, RefreshCw, AlertCircle, Loader2 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
+import { useTenant } from "@/lib/tenant";
+import { getUser } from "@/lib/auth";
 import { BulkImportDialog } from "@/components/app/BulkImportDialog";
 import { toast } from "sonner";
 
@@ -21,16 +23,50 @@ export const Route = createFileRoute("/_app/customers")({
 });
 
 function CustomersPage() {
+  const tenant = useTenant();
+  const me = getUser();
   const customers = useStore((s) => s.customers);
   const sales = useStore((s) => s.sales);
+
+  const activeTenantId = (tenant?.id && tenant.id !== "T001" ? tenant.id : null) || (me?.tenantId && me.tenantId !== "T001" ? me.tenantId : null) || "";
+
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [form, setForm] = useState({ name: "", phone: "", doctor: "", address: "" });
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const loadData = useCallback(async (isManualRefresh = false) => {
+    if (!activeTenantId) {
+      setLoading(false);
+      setFetchError("Shop authentication session required. Please log in to view customers.");
+      return;
+    }
+    if (isManualRefresh) setRefreshing(true);
+    else setLoading(true);
+    setFetchError(null);
+
+    try {
+      const [custRes] = await Promise.all([
+        actions.syncCustomers(activeTenantId),
+        actions.syncSales(activeTenantId),
+      ]);
+      if (custRes?.error) {
+        setFetchError(custRes.error);
+      }
+    } catch (err: any) {
+      setFetchError(err?.message || "Failed to load customers from database.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [activeTenantId]);
 
   useEffect(() => {
-    actions.syncCustomers();
-  }, []);
+    loadData();
+  }, [loadData]);
 
   const enriched = useMemo(() => {
     return customers.map((c) => {
@@ -54,10 +90,10 @@ function CustomersPage() {
     if (res?.error) {
       toast.error(`Database save error: ${res.error}`);
     } else {
-      toast.success("Customer added");
+      toast.success("Customer added successfully");
+      setForm({ name: "", phone: "", doctor: "", address: "" });
+      setOpen(false);
     }
-    setForm({ name: "", phone: "", doctor: "", address: "" });
-    setOpen(false);
   };
 
   return (
@@ -71,15 +107,38 @@ function CustomersPage() {
             {customers.length} customers · new numbers on the bill screen are auto-saved here
           </p>
         </div>
-        <div className="flex gap-2 flex-wrap">
-          <Button variant="outline" onClick={() => setBulkOpen(true)}>
+        <div className="flex gap-2 flex-wrap items-center">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => loadData(true)}
+            disabled={loading || refreshing}
+            className="h-9 gap-1.5"
+            title="Refresh customers from database"
+          >
+            <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin text-primary" : ""}`} />
+            Refresh
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setBulkOpen(true)} className="h-9">
             <FileSpreadsheet className="h-4 w-4 mr-1.5" /> Bulk Import
           </Button>
-          <Button onClick={() => setOpen(true)}>
+          <Button size="sm" onClick={() => setOpen(true)} className="h-9">
             <Plus className="h-4 w-4 mr-1.5" /> Add Customer
           </Button>
         </div>
       </div>
+
+      {fetchError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
+            <span><strong>Database Error:</strong> {fetchError}</span>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => loadData(true)} className="h-7 text-xs border-rose-300">
+            Retry
+          </Button>
+        </div>
+      )}
 
       <Card className="p-4 space-y-3">
         <div className="relative max-w-md">
@@ -105,7 +164,17 @@ function CustomersPage() {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {filtered.map((c) => (
+            {loading && (
+              <TableRow>
+                <TableCell colSpan={7} className="text-center py-10 text-muted-foreground">
+                  <div className="flex items-center justify-center gap-2">
+                    <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                    <span>Loading customers from database...</span>
+                  </div>
+                </TableCell>
+              </TableRow>
+            )}
+            {!loading && filtered.map((c) => (
               <TableRow key={c.id}>
                 <TableCell className="font-medium">{c.name}</TableCell>
                 <TableCell className="text-sm flex items-center gap-1.5">
@@ -122,11 +191,12 @@ function CustomersPage() {
                     size="icon" variant="ghost"
                     className="h-8 w-8 text-destructive hover:text-destructive"
                     onClick={async () => {
+                      if (!confirm(`Delete customer ${c.name}?`)) return;
                       const res = await actions.deleteCustomer(c.id);
                       if (res?.error) {
                         toast.error(`Database delete error: ${res.error}`);
                       } else {
-                        toast.success("Deleted");
+                        toast.success("Customer deleted");
                       }
                     }}
                   >
@@ -135,7 +205,7 @@ function CustomersPage() {
                 </TableCell>
               </TableRow>
             ))}
-            {filtered.length === 0 && (
+            {!loading && filtered.length === 0 && (
               <TableRow><TableCell colSpan={7} className="text-center py-10 text-muted-foreground">
                 No customers found.
               </TableCell></TableRow>

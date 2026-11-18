@@ -14,8 +14,9 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  Search, RefreshCcw, RotateCcw, ChevronDown, ChevronUp, Trash2, AlertCircle,
+  Search, RefreshCcw, RotateCcw, ChevronDown, ChevronUp, Trash2, AlertCircle, Filter, Calendar, FileText, CheckCircle2,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
 import type { Sale, SaleItem } from "@/lib/store";
@@ -25,8 +26,88 @@ import { toast } from "sonner";
 
 export const Route = createFileRoute("/_app/sales-returns")({
   head: () => ({ meta: [{ title: "Sales Returns · RSP Medical Billing" }] }),
+  validateSearch: (search: Record<string, unknown>): { invoice?: string } => ({
+    invoice: typeof search.invoice === "string" ? search.invoice : undefined,
+  }),
   component: SalesReturnsPage,
 });
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+type DatePeriod = "all" | "today" | "yesterday" | "week" | "month" | "custom";
+type ReturnStatusFilter = "all" | "not_returned" | "partially_returned" | "fully_returned";
+
+function matchesDatePeriod(
+  dateStr: string | undefined | null,
+  period: DatePeriod,
+  customFrom?: string,
+  customTo?: string
+): boolean {
+  if (period === "all") return true;
+  if (!dateStr) return false;
+  const clean = dateStr.includes("T") ? dateStr : `${dateStr.replace(" ", "T")}`;
+  const d = new Date(clean.length === 10 ? `${clean}T00:00:00` : clean);
+  if (isNaN(d.getTime())) return false;
+
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  if (period === "today") {
+    return d >= todayStart;
+  }
+  if (period === "yesterday") {
+    const yestStart = new Date(todayStart);
+    yestStart.setDate(yestStart.getDate() - 1);
+    return d >= yestStart && d < todayStart;
+  }
+  if (period === "week") {
+    const sevenDaysAgo = new Date(todayStart);
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    return d >= sevenDaysAgo;
+  }
+  if (period === "month") {
+    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
+  }
+  if (period === "custom") {
+    const targetDateStr = d.toISOString().slice(0, 10);
+    if (customFrom && targetDateStr < customFrom) return false;
+    if (customTo && targetDateStr > customTo) return false;
+    return true;
+  }
+  return true;
+}
+
+function getInvoiceReturnDetails(sale: Sale, salesReturns: any[]) {
+  const prevReturns = salesReturns.filter((r) => r.originalSaleId === sale.id);
+  const totalReturned = prevReturns.reduce((sum, r) => sum + (Number(r.returnAmount) || 0), 0);
+  const grand = Number(sale.grand) || 0;
+  const returnableBalance = Math.max(0, Math.round((grand - totalReturned) * 100) / 100);
+
+  let statusKey: "not_returned" | "partially_returned" | "fully_returned" = "not_returned";
+  let statusLabel = "Not Returned";
+  let badgeClass = "bg-slate-100 text-slate-800 border-slate-300 dark:bg-slate-900 dark:text-slate-300";
+
+  if (prevReturns.length > 0) {
+    if (returnableBalance <= 0) {
+      statusKey = "fully_returned";
+      statusLabel = "Fully Returned";
+      badgeClass = "bg-purple-100 text-purple-800 border-purple-300 dark:bg-purple-950 dark:text-purple-300";
+    } else {
+      statusKey = "partially_returned";
+      statusLabel = "Partially Returned";
+      badgeClass = "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950 dark:text-amber-300";
+    }
+  }
+
+  return {
+    totalReturned,
+    returnableBalance,
+    statusKey,
+    statusLabel,
+    badgeClass,
+    prevReturnsCount: prevReturns.length,
+  };
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -49,11 +130,20 @@ type ReturnLineState = {
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 function SalesReturnsPage() {
+  const { invoice: queryInvoice } = Route.useSearch();
   const sales = useStore((s) => s.sales);
   const salesReturns = useStore((s) => s.salesReturns);
   const [me, setMe] = useState<ReturnType<typeof getUser>>(null);
+  const [activeTab, setActiveTab] = useState<"invoices" | "history">("invoices");
 
-  // Invoice search
+  // Invoices list filters
+  const [salesSearchQuery, setSalesSearchQuery] = useState("");
+  const [datePeriod, setDatePeriod] = useState<DatePeriod>("all");
+  const [statusFilter, setStatusFilter] = useState<ReturnStatusFilter>("all");
+  const [customFrom, setCustomFrom] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [customTo, setCustomTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
+
+  // Invoice search in modal
   const [invoiceQuery, setInvoiceQuery] = useState("");
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
 
@@ -74,7 +164,55 @@ function SalesReturnsPage() {
     actions.syncSalesReturns();
   }, []);
 
+  // Automatically select invoice if passed in search query
+  useEffect(() => {
+    if (queryInvoice && sales.length > 0) {
+      const targetSale = sales.find((s) => s.id.toLowerCase() === queryInvoice.toLowerCase());
+      if (targetSale) {
+        selectSale(targetSale);
+        setCreateOpen(true);
+      }
+    }
+  }, [queryInvoice, sales]);
+
   const canCreate = me ? (CAN[me.role]?.billing ?? true) : true;
+
+  // ── Invoices list with return status ────────────────────────────────────────
+  const invoicesWithReturnInfo = useMemo(() => {
+    const q = salesSearchQuery.toLowerCase().trim();
+
+    return sales
+      .filter((s) => s.status !== "cancelled")
+      .map((s) => {
+        const retInfo = getInvoiceReturnDetails(s, salesReturns);
+        return {
+          sale: s,
+          ...retInfo,
+        };
+      })
+      .filter((item) => {
+        // Query filter
+        if (q) {
+          const match =
+            item.sale.id.toLowerCase().includes(q) ||
+            (item.sale.customerName && item.sale.customerName.toLowerCase().includes(q)) ||
+            (item.sale.phone && item.sale.phone.toLowerCase().includes(q));
+          if (!match) return false;
+        }
+
+        // Date filter
+        if (!matchesDatePeriod(item.sale.date, datePeriod, customFrom, customTo)) {
+          return false;
+        }
+
+        // Status filter
+        if (statusFilter !== "all" && item.statusKey !== statusFilter) {
+          return false;
+        }
+
+        return true;
+      });
+  }, [sales, salesReturns, salesSearchQuery, datePeriod, statusFilter, customFrom, customTo]);
 
   // ── Invoice search ──────────────────────────────────────────────────────────
   const filteredSales = useMemo(() => {
@@ -238,146 +376,339 @@ function SalesReturnsPage() {
       </div>
 
       {/* Stats strip */}
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Card className="p-4">
-          <div className="text-xs text-muted-foreground">Total Returns</div>
-          <div className="text-2xl font-semibold">{salesReturns.length}</div>
-        </Card>
-        <Card className="p-4">
-          <div className="text-xs text-muted-foreground">Total Returned Value</div>
-          <div className="text-2xl font-semibold text-primary">
-            ₹{salesReturns.reduce((s, r) => s + (Number(r.returnAmount) || 0), 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}
-          </div>
-        </Card>
-        <Card className="p-4">
-          <div className="text-xs text-muted-foreground">GST Refund Amount</div>
-          <div className="text-2xl font-semibold text-amber-600">
-            ₹{salesReturns.reduce((s, r) => s + (Number(r.gstAmount) || 0), 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}
-          </div>
-        </Card>
-      </div>
+      {(() => {
+        const curMonthStr = new Date().toISOString().slice(0, 7);
+        const thisMonthReturns = salesReturns.filter((r) => (r.returnDate || "").startsWith(curMonthStr));
+        const thisMonthTotal = thisMonthReturns.reduce((s, r) => s + (Number(r.returnAmount) || 0), 0);
+        const allTimeTotal = salesReturns.reduce((s, r) => s + (Number(r.returnAmount) || 0), 0);
+        const allTimeGst = salesReturns.reduce((s, r) => s + (Number(r.gstAmount) || 0), 0);
+        const thisMonthGst = thisMonthReturns.reduce((s, r) => s + (Number(r.gstAmount) || 0), 0);
 
-      {/* Return history */}
-      <Card className="p-4 space-y-3">
-        <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="text-sm font-semibold">Return History</div>
-          <div className="relative min-w-[220px]">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input
-              className="pl-9 h-9"
-              placeholder="Search return no, invoice, customer…"
-              value={historyQuery}
-              onChange={(e) => setHistoryQuery(e.target.value)}
-            />
+        return (
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">Total Returns</div>
+              <div className="text-2xl font-semibold">{salesReturns.length}</div>
+              <div className="text-xs text-muted-foreground mt-0.5">
+                This Month: {thisMonthReturns.length} return{thisMonthReturns.length === 1 ? "" : "s"}
+              </div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">Total Returned Value</div>
+              <div className="text-2xl font-semibold text-primary">
+                ₹{allTimeTotal.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+              </div>
+              <div className="text-xs text-muted-foreground mt-0.5">
+                This Month: ₹{thisMonthTotal.toLocaleString("en-IN", { maximumFractionDigits: 2 })} (matches Accounts)
+              </div>
+            </Card>
+            <Card className="p-4">
+              <div className="text-xs text-muted-foreground">GST Refund Amount</div>
+              <div className="text-2xl font-semibold text-amber-600">
+                ₹{allTimeGst.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+              </div>
+              <div className="text-xs text-muted-foreground mt-0.5">
+                This Month: ₹{thisMonthGst.toLocaleString("en-IN", { maximumFractionDigits: 2 })}
+              </div>
+            </Card>
           </div>
-        </div>
-        <div className="overflow-x-auto">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Return No</TableHead>
-                <TableHead>Date</TableHead>
-                <TableHead>Original Invoice</TableHead>
-                <TableHead>Customer</TableHead>
-                <TableHead>Items</TableHead>
-                <TableHead>Reason</TableHead>
-                <TableHead className="text-right">Return Amt</TableHead>
-                <TableHead className="text-right">GST</TableHead>
-                <TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {filteredReturns.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={9} className="text-center py-12 text-muted-foreground">
-                    No returns recorded yet.
-                  </TableCell>
-                </TableRow>
-              )}
-              {filteredReturns.map((r) => {
-                const dateStr = (() => {
-                  try {
-                    return r.returnDate ? new Date(r.returnDate).toLocaleString("en-IN") : "—";
-                  } catch {
-                    return r.returnDate || "—";
-                  }
-                })();
-                const retAmt = Number(r.returnAmount) || 0;
-                const gstAmt = Number(r.gstAmount) || 0;
-                const itemsCount = (r.items ?? []).length;
+        );
+      })()}
 
-                return (
-                  <Fragment key={r.id}>
-                    <TableRow className="cursor-pointer hover:bg-muted/30" onClick={() => setExpandedReturn(expandedReturn === r.id ? null : r.id)}>
-                      <TableCell className="font-medium">{r.returnNo}</TableCell>
-                      <TableCell className="text-sm">{dateStr}</TableCell>
-                      <TableCell>
-                        <Badge variant="outline" className="font-mono text-xs">{r.originalSaleId}</Badge>
-                      </TableCell>
-                      <TableCell>
-                        <div className="font-medium">{r.customerName || "Walk-in"}</div>
-                        <div className="text-xs text-muted-foreground">{r.phone || "walk-in"}</div>
-                      </TableCell>
-                      <TableCell>{itemsCount}</TableCell>
-                      <TableCell className="text-sm text-muted-foreground max-w-[160px] truncate">{r.reason || "—"}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums text-destructive">
-                        ₹{retAmt.toFixed(2)}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums text-amber-600 text-sm">
-                        ₹{gstAmt.toFixed(2)}
-                      </TableCell>
-                      <TableCell>
-                        {expandedReturn === r.id
-                          ? <ChevronUp className="h-4 w-4 text-muted-foreground" />
-                          : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
+      {/* Main Tabs: Invoices for Return vs Return History */}
+      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="space-y-4">
+        <TabsList className="grid grid-cols-2 max-w-md">
+          <TabsTrigger value="invoices" className="gap-2">
+            <FileText className="h-4 w-4" /> Sales Invoices ({invoicesWithReturnInfo.length})
+          </TabsTrigger>
+          <TabsTrigger value="history" className="gap-2">
+            <RotateCcw className="h-4 w-4" /> Return History ({salesReturns.length})
+          </TabsTrigger>
+        </TabsList>
+
+        {/* ── TAB 1: Sales Invoices with Return Status & Action ─────────────── */}
+        <TabsContent value="invoices" className="space-y-4">
+          <Card className="p-4 space-y-3">
+            {/* Filter controls */}
+            <div className="flex flex-wrap gap-2.5 items-center justify-between">
+              <div className="flex flex-wrap gap-2.5 items-center flex-1 min-w-[280px]">
+                <div className="relative min-w-[240px] flex-1 max-w-sm">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    className="pl-9 h-9 text-xs"
+                    placeholder="Search invoice no, customer name or phone…"
+                    value={salesSearchQuery}
+                    onChange={(e) => setSalesSearchQuery(e.target.value)}
+                  />
+                </div>
+
+                <Select value={datePeriod} onValueChange={(v) => setDatePeriod(v as DatePeriod)}>
+                  <SelectTrigger className="w-36 h-9 text-xs">
+                    <Calendar className="h-3.5 w-3.5 mr-1 text-muted-foreground" />
+                    <SelectValue placeholder="Period" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Time</SelectItem>
+                    <SelectItem value="today">Today</SelectItem>
+                    <SelectItem value="yesterday">Yesterday</SelectItem>
+                    <SelectItem value="week">Last 7 Days</SelectItem>
+                    <SelectItem value="month">This Month</SelectItem>
+                    <SelectItem value="custom">Custom Range</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                {datePeriod === "custom" && (
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="date"
+                      className="h-9 text-xs w-36"
+                      value={customFrom}
+                      onChange={(e) => setCustomFrom(e.target.value)}
+                    />
+                    <span className="text-xs text-muted-foreground">to</span>
+                    <Input
+                      type="date"
+                      className="h-9 text-xs w-36"
+                      value={customTo}
+                      onChange={(e) => setCustomTo(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as ReturnStatusFilter)}>
+                  <SelectTrigger className="w-40 h-9 text-xs">
+                    <Filter className="h-3.5 w-3.5 mr-1 text-muted-foreground" />
+                    <SelectValue placeholder="Return Status" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Return Statuses</SelectItem>
+                    <SelectItem value="not_returned">Not Returned</SelectItem>
+                    <SelectItem value="partially_returned">Partially Returned</SelectItem>
+                    <SelectItem value="fully_returned">Fully Returned</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                {(salesSearchQuery || datePeriod !== "all" || statusFilter !== "all") && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-9 text-xs"
+                    onClick={() => {
+                      setSalesSearchQuery("");
+                      setDatePeriod("all");
+                      setStatusFilter("all");
+                    }}
+                  >
+                    Reset
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* Invoices Table */}
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Invoice No</TableHead>
+                    <TableHead>Date</TableHead>
+                    <TableHead>Customer</TableHead>
+                    <TableHead className="text-right">Total Amount</TableHead>
+                    <TableHead className="text-right">Returned Amount</TableHead>
+                    <TableHead className="text-right">Returnable Balance</TableHead>
+                    <TableHead>Return Status</TableHead>
+                    <TableHead className="text-right">Action</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {invoicesWithReturnInfo.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={8} className="text-center py-12 text-muted-foreground">
+                        No invoices match the selected search and filter criteria.
                       </TableCell>
                     </TableRow>
-                    {expandedReturn === r.id && (
-                      <TableRow key={`${r.id}_expanded`} className="bg-muted/30">
-                        <TableCell colSpan={9} className="p-0">
-                          <div className="px-6 py-3">
-                            <div className="text-xs font-semibold text-muted-foreground mb-2">
-                              Processed by: {r.processedByName || r.processedBy || "—"}
-                            </div>
-                            <Table>
-                              <TableHeader>
-                                <TableRow>
-                                  <TableHead>Medicine</TableHead>
-                                  <TableHead>Batch</TableHead>
-                                  <TableHead className="text-center">Original Qty</TableHead>
-                                  <TableHead className="text-center">Returned Qty</TableHead>
-                                  <TableHead>Unit</TableHead>
-                                  <TableHead className="text-right">Rate</TableHead>
-                                  <TableHead className="text-center">GST%</TableHead>
-                                  <TableHead className="text-right">Return Amt</TableHead>
-                                </TableRow>
-                              </TableHeader>
-                              <TableBody>
-                                {(r.items ?? []).map((it, i) => (
-                                  <TableRow key={i}>
-                                    <TableCell className="font-medium">{it.medicineName || "—"}</TableCell>
-                                    <TableCell className="font-mono text-xs">{it.batch || "—"}</TableCell>
-                                    <TableCell className="text-center">{it.originalQty ?? 0}</TableCell>
-                                    <TableCell className="text-center font-semibold text-destructive">{it.returnedQty ?? 0}</TableCell>
-                                    <TableCell className="text-xs">{it.unit || "Units"}</TableCell>
-                                    <TableCell className="text-right tabular-nums">₹{Number(it.rate || 0).toFixed(2)}</TableCell>
-                                    <TableCell className="text-center">{it.gst ?? 0}%</TableCell>
-                                    <TableCell className="text-right font-semibold tabular-nums">₹{Number(it.returnAmount || 0).toFixed(2)}</TableCell>
-                                  </TableRow>
-                                ))}
-                              </TableBody>
-                            </Table>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      </Card>
+                  )}
+                  {invoicesWithReturnInfo.map((inv) => (
+                    <TableRow key={inv.sale.id} className="hover:bg-muted/30">
+                      <TableCell className="font-medium font-mono text-xs">{inv.sale.id}</TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">
+                        {(() => {
+                          try {
+                            return inv.sale.date ? new Date(inv.sale.date).toLocaleDateString("en-IN") : "—";
+                          } catch {
+                            return inv.sale.date || "—";
+                          }
+                        })()}
+                      </TableCell>
+                      <TableCell>
+                        <div className="font-medium text-xs">{inv.sale.customerName || "Walk-in"}</div>
+                        <div className="text-[11px] text-muted-foreground">{inv.sale.phone || "—"}</div>
+                      </TableCell>
+                      <TableCell className="text-right font-medium text-xs tabular-nums">
+                        ₹{Number(inv.sale.grand || 0).toLocaleString("en-IN")}
+                      </TableCell>
+                      <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
+                        {inv.totalReturned > 0 ? (
+                          <span className="text-destructive font-semibold">₹{inv.totalReturned.toFixed(2)}</span>
+                        ) : (
+                          "₹0.00"
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right text-xs font-semibold tabular-nums text-foreground">
+                        ₹{inv.returnableBalance.toFixed(2)}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className={inv.badgeClass}>
+                          {inv.statusLabel}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          variant={inv.returnableBalance > 0 ? "default" : "outline"}
+                          className="h-8 gap-1.5 text-xs"
+                          disabled={inv.returnableBalance <= 0 || !canCreate}
+                          title={inv.returnableBalance <= 0 ? "All items have been fully returned" : "Process return for this invoice"}
+                          onClick={() => {
+                            selectSale(inv.sale);
+                            setCreateOpen(true);
+                          }}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" /> Return
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </Card>
+        </TabsContent>
+
+        {/* ── TAB 2: Return History ────────────────────────────────────────── */}
+        <TabsContent value="history" className="space-y-4">
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="text-sm font-semibold">Processed Returns</div>
+              <div className="relative min-w-[220px]">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                <Input
+                  className="pl-9 h-9 text-xs"
+                  placeholder="Search return no, invoice, customer…"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Return No</TableHead>
+                    <TableHead>Date</TableHead>
+                    <TableHead>Original Invoice</TableHead>
+                    <TableHead>Customer</TableHead>
+                    <TableHead>Items</TableHead>
+                    <TableHead>Reason</TableHead>
+                    <TableHead className="text-right">Return Amt</TableHead>
+                    <TableHead className="text-right">GST</TableHead>
+                    <TableHead />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredReturns.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={9} className="text-center py-12 text-muted-foreground">
+                        No returns recorded yet.
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {filteredReturns.map((r) => {
+                    const dateStr = (() => {
+                      try {
+                        return r.returnDate ? new Date(r.returnDate).toLocaleString("en-IN") : "—";
+                      } catch {
+                        return r.returnDate || "—";
+                      }
+                    })();
+                    const retAmt = Number(r.returnAmount) || 0;
+                    const gstAmt = Number(r.gstAmount) || 0;
+                    const itemsCount = (r.items ?? []).length;
+
+                    return (
+                      <Fragment key={r.id}>
+                        <TableRow className="cursor-pointer hover:bg-muted/30" onClick={() => setExpandedReturn(expandedReturn === r.id ? null : r.id)}>
+                          <TableCell className="font-medium">{r.returnNo}</TableCell>
+                          <TableCell className="text-sm">{dateStr}</TableCell>
+                          <TableCell>
+                            <Badge variant="outline" className="font-mono text-xs">{r.originalSaleId}</Badge>
+                          </TableCell>
+                          <TableCell>
+                            <div className="font-medium">{r.customerName || "Walk-in"}</div>
+                            <div className="text-xs text-muted-foreground">{r.phone || "walk-in"}</div>
+                          </TableCell>
+                          <TableCell>{itemsCount}</TableCell>
+                          <TableCell className="text-sm text-muted-foreground max-w-[160px] truncate">{r.reason || "—"}</TableCell>
+                          <TableCell className="text-right font-semibold tabular-nums text-destructive">
+                            ₹{retAmt.toFixed(2)}
+                          </TableCell>
+                          <TableCell className="text-right tabular-nums text-amber-600 text-sm">
+                            ₹{gstAmt.toFixed(2)}
+                          </TableCell>
+                          <TableCell>
+                            {expandedReturn === r.id
+                              ? <ChevronUp className="h-4 w-4 text-muted-foreground" />
+                              : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
+                          </TableCell>
+                        </TableRow>
+                        {expandedReturn === r.id && (
+                          <TableRow key={`${r.id}_expanded`} className="bg-muted/30">
+                            <TableCell colSpan={9} className="p-0">
+                              <div className="px-6 py-3">
+                                <div className="text-xs font-semibold text-muted-foreground mb-2">
+                                  Processed by: {r.processedByName || r.processedBy || "—"}
+                                </div>
+                                <Table>
+                                  <TableHeader>
+                                    <TableRow>
+                                      <TableHead>Medicine</TableHead>
+                                      <TableHead>Batch</TableHead>
+                                      <TableHead className="text-center">Original Qty</TableHead>
+                                      <TableHead className="text-center">Returned Qty</TableHead>
+                                      <TableHead>Unit</TableHead>
+                                      <TableHead className="text-right">Rate</TableHead>
+                                      <TableHead className="text-center">GST%</TableHead>
+                                      <TableHead className="text-right">Return Amt</TableHead>
+                                    </TableRow>
+                                  </TableHeader>
+                                  <TableBody>
+                                    {(r.items ?? []).map((it, i) => (
+                                      <TableRow key={i}>
+                                        <TableCell className="font-medium">{it.medicineName || "—"}</TableCell>
+                                        <TableCell className="font-mono text-xs">{it.batch || "—"}</TableCell>
+                                        <TableCell className="text-center">{it.originalQty ?? 0}</TableCell>
+                                        <TableCell className="text-center font-semibold text-destructive">{it.returnedQty ?? 0}</TableCell>
+                                        <TableCell className="text-xs">{it.unit || "Units"}</TableCell>
+                                        <TableCell className="text-right tabular-nums">₹{Number(it.rate || 0).toFixed(2)}</TableCell>
+                                        <TableCell className="text-center">{it.gst ?? 0}%</TableCell>
+                                        <TableCell className="text-right font-semibold tabular-nums">₹{Number(it.returnAmount || 0).toFixed(2)}</TableCell>
+                                      </TableRow>
+                                    ))}
+                                  </TableBody>
+                                </Table>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          </Card>
+        </TabsContent>
+      </Tabs>
 
       {/* ── Create Return Dialog ─────────────────────────────────────────────── */}
       <Dialog open={createOpen} onOpenChange={(v) => {
@@ -467,8 +798,9 @@ function SalesReturnsPage() {
                         <TableHead className="w-10" />
                         <TableHead>Medicine</TableHead>
                         <TableHead>Batch</TableHead>
-                        <TableHead className="text-center">Sold</TableHead>
-                        <TableHead className="text-center">Eligible</TableHead>
+                        <TableHead className="text-center">Sold Qty</TableHead>
+                        <TableHead className="text-center">Prev Returned</TableHead>
+                        <TableHead className="text-center">Returnable</TableHead>
                         <TableHead className="text-center">Return Qty</TableHead>
                         <TableHead className="text-center">Restock?</TableHead>
                         <TableHead className="text-right">Rate</TableHead>
@@ -499,6 +831,13 @@ function SalesReturnsPage() {
                             <TableCell className="font-mono text-xs">{line.batch || "—"}</TableCell>
                             <TableCell className="text-center font-mono">
                               {line.originalQty} <span className="text-[10px] text-muted-foreground">{line.unit}</span>
+                            </TableCell>
+                            <TableCell className="text-center font-mono text-xs text-muted-foreground">
+                              {line.alreadyReturnedQty > 0 ? (
+                                <span className="text-destructive font-semibold">{line.alreadyReturnedQty}</span>
+                              ) : (
+                                "0"
+                              )}
                             </TableCell>
                             <TableCell className="text-center">
                               <Badge variant={line.eligibleQty > 0 ? "secondary" : "outline"} className="font-mono text-xs">

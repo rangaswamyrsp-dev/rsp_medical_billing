@@ -4,7 +4,8 @@ import {
   Search, ScanBarcode, Plus, Trash2, Save, Printer, PauseCircle, X,
   Percent, Keyboard, User, Phone, Stethoscope, UserCheck, PlayCircle, ReceiptText, Minus,
   Banknote, Smartphone, GitFork, History, Star, ShoppingBag, Gift, CreditCard, IndianRupee,
-  MessageCircle, ChevronRight, MapPin, Pill, AlertCircle, FileText, Check, ChevronUp, ChevronDown
+  MessageCircle, ChevronRight, MapPin, Pill, AlertCircle, AlertTriangle, FileText, Check, ChevronUp, ChevronDown, Boxes,
+  Loader2
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,7 +23,7 @@ import { toast } from "sonner";
 import type { Medicine } from "@/data/medicines";
 import { cn } from "@/lib/utils";
 import { actions, useStore, useHydrated, type Sale } from "@/lib/store";
-import { normalizeMedName } from "@/lib/medicines-supabase";
+import { normalizeMedName, sb_searchMedicines } from "@/lib/medicines-supabase";
 import { printReceipt } from "@/lib/print";
 import { BarcodeScanner } from "@/components/app/BarcodeScanner";
 import { getUser } from "@/lib/auth";
@@ -32,6 +33,7 @@ import {
   calculateUnitMrp,
   formatStockDisplay,
 } from "@/lib/medicine-units";
+import { findMatchingStorageRule, type StorageRule } from "@/lib/storage-service";
 
 export const Route = createFileRoute("/_app/")({
   head: () => ({
@@ -112,13 +114,33 @@ function isMedicineExpiringSoon(expiry: string | undefined): boolean {
   return false;
 }
 
-function formatLocationDisplay(m: Medicine): string {
+function formatLocationDisplay(m: Medicine, rules?: StorageRule[]): string {
   const rack = m.rack ? m.rack.trim() : "";
   const box = m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic" ? m.box_no.trim() : "";
+
+  if (rules && rules.length > 0) {
+    const { rule } = findMatchingStorageRule(m, rules);
+    if (rule) {
+      if (rule.storage_mode === "box_only") {
+        return box || "Location not assigned";
+      }
+      if (rule.storage_mode === "rack_only") {
+        return rack || "Location not assigned";
+      }
+      if (rule.storage_mode === "rack_box" || rule.storage_mode === "box_wise") {
+        if (rack && box) return `${rack}-${box}`;
+        if (rack) return rack;
+        if (box) return box;
+        return "Location not assigned";
+      }
+    }
+  }
+
+  // Fallback: If only box is populated (e.g. Box Only mode), show only box!
+  if (!rack && box) return box;
+  if (rack && !box) return rack;
   if (rack && box) return `${rack}-${box}`;
-  if (rack) return rack;
-  if (box) return box;
-  return "Unassigned";
+  return "Location not assigned";
 }
 
 // ── Helper: Normalized Composition for Alternative Brands ───────────────────
@@ -492,7 +514,7 @@ function buildWhatsAppMessage(sale: Sale, isLoan: boolean, outstandingAmount?: n
       ``,
       `Manage your Business on your phone.`,
       `For more information:`,
-      `https://billing.rspsoftwares.com`,
+      `https://medibill.rspsoftwares.com`,
     ].join("\n");
   }
 
@@ -516,7 +538,7 @@ function buildWhatsAppMessage(sale: Sale, isLoan: boolean, outstandingAmount?: n
     ``,
     `Manage your Business on your phone.`,
     `For more information:`,
-    `https://billing.rspsoftwares.com`,
+    `https://medibill.rspsoftwares.com`,
   ].join("\n");
 }
 
@@ -527,6 +549,7 @@ function BillingPage() {
   const customers = useStore((s) => s.customers);
   const printer = useStore((s) => s.printer);
   const held = useStore((s) => s.held);
+  const storageRules = useStore((s) => s.storageRules);
   const tenant = useTenant();
   const f = useFeatures();
   const copy = TYPE_COPY[tenant.type];
@@ -535,9 +558,10 @@ function BillingPage() {
   useEffect(() => setMe(getUser()), []);
 
   const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [isSearchingDb, setIsSearchingDb] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
 
   const [items, setItems] = useState<LineItem[]>([]);
   const [customer, setCustomer] = useState({ name: "", phone: "", doctor: "" });
@@ -553,6 +577,8 @@ function BillingPage() {
   const [discountType, setDiscountType] = useState<"pct" | "amt">("pct");
   const [billNote, setBillNote] = useState("");
   const [noteOpen, setNoteOpen] = useState(false);
+  const [qtyInputs, setQtyInputs] = useState<Record<string, string>>({});
+  const [batchSelectMatches, setBatchSelectMatches] = useState<Medicine[] | null>(null);
 
   // Keyboard navigation & debouncing refs
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -562,45 +588,66 @@ function BillingPage() {
   useEffect(() => {
     setInv(invoiceNo());
     actions.syncSales();
+    actions.syncMedicines();
   }, []);
-
-  // Debounce search query (180ms)
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedQuery(query.trim());
-    }, 180);
-    return () => clearTimeout(handler);
-  }, [query]);
-
-  // Open dropdown when query is typed, reset selection index to 0
-  useEffect(() => {
-    if (query.trim().length > 0) {
-      setIsSearchOpen(true);
-      setSelectedIndex(0);
-    } else {
-      setIsSearchOpen(false);
-    }
-  }, [query]);
 
   // Autofocus search on initial mount
   useEffect(() => {
     searchInputRef.current?.focus();
   }, []);
 
+  // Background debounced Supabase fallback search for large inventories or newly added medicines
+  useEffect(() => {
+    const raw = query.trim();
+    if (raw.length < 2) {
+      setIsSearchingDb(false);
+      setDbError(null);
+      return;
+    }
+
+    let active = true;
+    const timer = setTimeout(async () => {
+      const tid = tenant?.id;
+      if (!tid) return;
+      setIsSearchingDb(true);
+      setDbError(null);
+      try {
+        const { medicines: remoteMeds, error } = await sb_searchMedicines(tid, raw);
+        if (!active) return;
+        if (error) {
+          setDbError(error);
+        } else if (remoteMeds && remoteMeds.length > 0) {
+          actions.mergeMedicines(remoteMeds);
+        }
+      } catch (e: any) {
+        if (active) setDbError(e?.message || "Search failed");
+      } finally {
+        if (active) setIsSearchingDb(false);
+      }
+    }, 280);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query, tenant?.id]);
+
   const today = hydrated
     ? new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
     : "";
 
-  // ── Exact Matches & Alternative Brands Calculations ─────────────────────────
+  // ── Instant Responsive Multi-Token Search & Alternatives ─────────────────────
   const { exactMatches, alternativeBrands } = useMemo(() => {
-    const q = debouncedQuery.toLowerCase();
-    if (!q) {
+    const raw = query.trim();
+    if (!raw) {
       return { exactMatches: [], alternativeBrands: [] };
     }
 
-    const normQ = normalizeMedName(debouncedQuery);
+    const q = raw.toLowerCase();
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const normQ = normalizeMedName(raw);
 
-    // 1. Exact Matches: search across Name, Brand/Company, Generic/Composition, Batch, Barcode/ID, Code
+    // 1. Instant multi-token search across Name, Brand, Composition, Batch, Barcode, Code, Rack, Box
     const matchingMedicines = medicines.filter((m) => {
       const name = (m.name || "").toLowerCase();
       const comp = (m.generic || "").toLowerCase();
@@ -608,23 +655,29 @@ function BillingPage() {
       const batch = (m.batch || "").toLowerCase();
       const id = (m.id || "").toLowerCase();
       const code = (m.code || "").toLowerCase();
+      const rack = (m.rack || "").toLowerCase();
+      const box = (m.box_no || "").toLowerCase();
 
-      return (
-        name.includes(q) ||
-        comp.includes(q) ||
-        brand.includes(q) ||
-        batch.includes(q) ||
-        id === q ||
-        code === q ||
-        (normQ.length > 0 && (
-          normalizeMedName(m.name).includes(normQ) ||
-          normalizeMedName(m.generic || "").includes(normQ) ||
-          normalizeMedName(m.code || "").includes(normQ)
-        ))
+      // Direct exact matches
+      if (id === q || code === q || batch === q) return true;
+
+      // Normalized name contains normalized query
+      if (normQ.length > 0 && normalizeMedName(m.name).includes(normQ)) return true;
+
+      // Multi-word token match: every token must match somewhere
+      return tokens.every(
+        (t) =>
+          name.includes(t) ||
+          comp.includes(t) ||
+          brand.includes(t) ||
+          batch.includes(t) ||
+          code.includes(t) ||
+          rack.includes(t) ||
+          box.includes(t)
       );
     });
 
-    // Prioritize results: exact barcode/id/code match -> name starts with -> name contains -> generic/brand
+    // Prioritize results: exact code/barcode -> name starts with -> name includes -> stock availability
     matchingMedicines.sort((a, b) => {
       const aName = (a.name || "").toLowerCase();
       const bName = (b.name || "").toLowerCase();
@@ -641,10 +694,19 @@ function BillingPage() {
       if (aStarts && !bStarts) return -1;
       if (!aStarts && bStarts) return 1;
 
+      const aHas = aName.includes(q);
+      const bHas = bName.includes(q);
+      if (aHas && !bHas) return -1;
+      if (!aHas && bHas) return 1;
+
+      // In-stock medicines prioritized over out-of-stock
+      if (a.stock > 0 && b.stock <= 0) return -1;
+      if (b.stock > 0 && a.stock <= 0) return 1;
+
       return aName.localeCompare(bName);
     });
 
-    const exacts = matchingMedicines.slice(0, 12);
+    const exacts = matchingMedicines.slice(0, 15);
 
     // 2. Alternative Brands: Find eligible medicines with the exact same verified composition & strength
     const verifiedCompositions = new Set<string>();
@@ -664,16 +726,13 @@ function BillingPage() {
       const exactIds = new Set(exacts.map((m) => m.id));
 
       alternatives = medicines.filter((other) => {
-        // Exclude exact matches already shown
         if (exactIds.has(other.id)) return false;
 
         const otherNorm = normalizeComposition(other.generic);
         if (!otherNorm) return false;
 
-        // Must match one of the verified active ingredient(s) + strength signatures
         if (!verifiedCompositions.has(otherNorm)) return false;
 
-        // Must have compatible dosage form
         const otherCategory = getDosageCategory(other);
         if (!matchedCategories.has(otherCategory)) return false;
 
@@ -686,11 +745,11 @@ function BillingPage() {
         return (a.name || "").localeCompare(b.name || "");
       });
 
-      alternatives = alternatives.slice(0, 10);
+      alternatives = alternatives.slice(0, 8);
     }
 
     return { exactMatches: exacts, alternativeBrands: alternatives };
-  }, [debouncedQuery, medicines]);
+  }, [query, medicines]);
 
   // Combined list for seamless keyboard navigation across both sections
   const allNavigableItems = useMemo(
@@ -760,6 +819,11 @@ function BillingPage() {
 
     setQuery("");
     setIsSearchOpen(false);
+    setQtyInputs((prev) => {
+      const next = { ...prev };
+      delete next[m.id];
+      return next;
+    });
     toast.success(`Added ${m.name}`);
 
     // Immediately focus the quantity input so cashier can check stock and set billing quantity
@@ -776,11 +840,7 @@ function BillingPage() {
     if (!isSearchOpen || allNavigableItems.length === 0) {
       if (e.key === "Enter" && query.trim()) {
         e.preventDefault();
-        // If query is an exact barcode match
-        const found = medicines.find(
-          (m) => m.id.toLowerCase() === query.toLowerCase() || m.batch.toLowerCase() === query.toLowerCase()
-        );
-        if (found) addItem(found);
+        onScan(query.trim());
       }
       return;
     }
@@ -820,6 +880,8 @@ function BillingPage() {
 
   const onScan = (scannedCode: string) => {
     const raw = scannedCode.trim();
+    if (!raw) return;
+
     let batchParam: string | null = null;
     let medParam: string | null = null;
     let shopParam: string | null = null;
@@ -833,7 +895,7 @@ function BillingPage() {
         medParam = urlObj.searchParams.get("med");
         shopParam = urlObj.searchParams.get("shop");
       }
-    } catch {}
+    } catch { }
 
     if (batchParam) {
       // Exact Batch Resolution
@@ -852,8 +914,13 @@ function BillingPage() {
       });
 
       if (exactBatch) {
+        if (isMedicineExpired(exactBatch.expiry)) {
+          toast.error(`Cannot add ${exactBatch.name} (Batch: ${exactBatch.batch}) — expired in ${formatExpiryDisplay(exactBatch.expiry)}!`);
+          return;
+        }
         addItem(exactBatch);
         toast.success(`Scanned QR: Added ${exactBatch.name} (Batch: ${exactBatch.batch})`);
+        toast.info("Please enter required quantity");
         return;
       } else {
         toast.error(`Batch not found: "${batchParam}". This exact batch does not exist in inventory.`);
@@ -862,17 +929,42 @@ function BillingPage() {
     }
 
     // Standard barcode (Code 128) or direct code/batch match
-    const found = medicines.find(
+    const rawLower = raw.toLowerCase();
+    const matches = medicines.filter(
       (m) =>
-        m.id.toLowerCase() === raw.toLowerCase() ||
-        (m.code && m.code.toLowerCase() === raw.toLowerCase()) ||
-        m.batch.toLowerCase() === raw.toLowerCase(),
+        m.id.toLowerCase() === rawLower ||
+        (m.code && m.code.toLowerCase() === rawLower) ||
+        m.batch.toLowerCase() === rawLower ||
+        (m.hsn && m.hsn.toLowerCase() === rawLower)
     );
-    if (found) {
+
+    if (matches.length === 1) {
+      const found = matches[0];
+      if (isMedicineExpired(found.expiry)) {
+        toast.error(`Cannot add ${found.name} (Batch: ${found.batch}) — expired in ${formatExpiryDisplay(found.expiry)}!`);
+        return;
+      }
       addItem(found);
       toast.success(`Scanned: Added ${found.name}`);
+      toast.info("Please enter required quantity");
+    } else if (matches.length > 1) {
+      // Check if one matches batch code exactly
+      const exactBatch = matches.find((m) => m.batch.toLowerCase() === rawLower);
+      if (exactBatch) {
+        if (isMedicineExpired(exactBatch.expiry)) {
+          toast.error(`Cannot add ${exactBatch.name} (Batch: ${exactBatch.batch}) — expired in ${formatExpiryDisplay(exactBatch.expiry)}!`);
+          return;
+        }
+        addItem(exactBatch);
+        toast.success(`Scanned: Added ${exactBatch.name} (Batch: ${exactBatch.batch})`);
+        toast.info("Please enter required quantity");
+      } else {
+        // Multiple batches found! Open batch selection modal
+        setBatchSelectMatches(matches);
+      }
     } else {
       setQuery(raw);
+      setIsSearchOpen(true);
       toast(`Scanned: ${raw} — searching inventory`);
     }
   };
@@ -893,7 +985,14 @@ function BillingPage() {
     );
   };
 
-  const removeItem = (id: string) => setItems((prev) => prev.filter((i) => i.id !== id));
+  const removeItem = (id: string) => {
+    setItems((prev) => prev.filter((i) => i.id !== id));
+    setQtyInputs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
 
   const applyLoyaltyDiscount = (pct: number) => {
     setDiscountType("pct");
@@ -941,6 +1040,7 @@ function BillingPage() {
 
   const clear = () => {
     setItems([]);
+    setQtyInputs({});
     setTotalDiscountPct(0);
     setTotalDiscountAmt(0);
     setDiscountType("pct");
@@ -960,6 +1060,44 @@ function BillingPage() {
     if (payment === "split") return `Cash ₹${splitAmounts.cash} + Online ₹${splitAmounts.online}`;
     if (payment === "loan") return "Credit / Loan";
     return payment;
+  };
+
+  const validateCheckout = (): boolean => {
+    if (items.length === 0) {
+      toast.error("Add at least one medicine to the bill");
+      return false;
+    }
+
+    // Validate any in-flight temporary quantity inputs
+    for (const it of items) {
+      const raw = qtyInputs[it.id];
+      if (raw !== undefined) {
+        const parsed = parseInt(raw, 10);
+        if (isNaN(parsed) || parsed <= 0) {
+          toast.error(`Please enter a valid quantity for ${it.name}`);
+          return false;
+        }
+      }
+    }
+
+    // Revalidate stock against latest store/db medicines to prevent overselling
+    const insufficient = items.find((it) => {
+      const latest = medicines.find((m) => m.id === it.id);
+      const avail = latest ? Number(latest.stock) || 0 : it.stock;
+      return it.qty > avail;
+    });
+
+    if (insufficient) {
+      const latest = medicines.find((m) => m.id === insufficient.id);
+      const avail = latest ? Number(latest.stock) || 0 : insufficient.stock;
+      const shortage = avail - insufficient.qty;
+      toast.error(
+        `Cannot complete sale: Insufficient stock for ${insufficient.name}. Available: ${avail}, Entered: ${insufficient.qty} (Shortage: ${shortage})`
+      );
+      return false;
+    }
+
+    return true;
   };
 
   const buildSalePayload = () => {
@@ -1034,7 +1172,7 @@ function BillingPage() {
   };
 
   const saveBill = async () => {
-    if (items.length === 0) return toast.error("Add at least one medicine to the bill");
+    if (!validateCheckout()) return;
     if (payment === "split" && splitAmounts.cash + splitAmounts.online <= 0)
       return toast.error("Enter split amounts first");
     if (payment === "loan") {
@@ -1069,7 +1207,7 @@ function BillingPage() {
   };
 
   const printBill = async () => {
-    if (items.length === 0) return toast.error("Add at least one medicine to the bill");
+    if (!validateCheckout()) return;
     if (payment === "split" && splitAmounts.cash + splitAmounts.online <= 0)
       return toast.error("Enter split amounts first");
     if (payment === "loan") {
@@ -1099,7 +1237,7 @@ function BillingPage() {
   };
 
   const whatsAppBill = async () => {
-    if (items.length === 0) return toast.error("Add at least one medicine");
+    if (!validateCheckout()) return;
     if (!customer.name.trim()) return toast.error("Customer name is mandatory");
     if (!customer.phone.trim()) return toast.error("Customer phone number is mandatory for WhatsApp");
     if (payment === "split" && splitAmounts.cash + splitAmounts.online <= 0)
@@ -1302,9 +1440,109 @@ function BillingPage() {
         </DialogContent>
       </Dialog>
 
-      <div className="px-4 lg:px-2 pb-24 xl:pb-6 pt-1 xl:pr-[326px] min-h-[calc(100vh-4rem)] bg-slate-50/50">
+      {/* Batch Selection Dialog for Barcode Scans matching multiple batches */}
+      <Dialog
+        open={batchSelectMatches !== null && batchSelectMatches.length > 0}
+        onOpenChange={(open) => {
+          if (!open) setBatchSelectMatches(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-xl max-h-[85vh] overflow-hidden flex flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-slate-900 font-bold">
+              <ScanBarcode className="h-5 w-5 text-emerald-600" /> Select Batch for Scanned Medicine
+            </DialogTitle>
+            <DialogDescription>
+              Multiple batches found for "{batchSelectMatches?.[0]?.name}". Choose the scanned batch to add to the bill.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex-1 overflow-y-auto space-y-2 py-2 pr-1">
+            {batchSelectMatches?.map((batchMed) => {
+              const expired = isMedicineExpired(batchMed.expiry);
+              const expSoon = isMedicineExpiringSoon(batchMed.expiry);
+              const locationText = formatLocationDisplay(batchMed, storageRules);
+              const pRate = Number(batchMed.new_rate !== undefined && batchMed.new_rate !== 0 ? batchMed.new_rate : batchMed.cost) || 0;
+              const profitDiff = Math.max(0, Number(batchMed.mrp) - pRate);
+
+              return (
+                <div
+                  key={batchMed.id}
+                  onClick={() => {
+                    if (expired) {
+                      toast.error(`Cannot select expired batch (${batchMed.batch})`);
+                      return;
+                    }
+                    setBatchSelectMatches(null);
+                    addItem(batchMed);
+                    toast.success(`Selected batch ${batchMed.batch} for ${batchMed.name}`);
+                    toast.info("Please enter required quantity");
+                  }}
+                  className={cn(
+                    "p-3 rounded-xl border flex items-center justify-between gap-3 transition-all",
+                    expired
+                      ? "bg-red-50/50 border-red-200 opacity-60 cursor-not-allowed"
+                      : "bg-white border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 cursor-pointer shadow-xs"
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-bold text-sm text-slate-900 truncate">
+                      {batchMed.name}
+                    </div>
+                    <div className="text-xs text-slate-600 truncate mt-0.5">
+                      {[batchMed.company, batchMed.generic].filter(Boolean).join(" • ")}
+                    </div>
+                    <div className="flex items-center gap-2 mt-1 flex-wrap text-xs">
+                      <span className="font-bold text-slate-800">
+                        Stock: {batchMed.stock}
+                      </span>
+                      <span className="text-slate-300">|</span>
+                      <span className="text-slate-600">
+                        Rack/Box: <strong>{locationText !== "Location not assigned" ? locationText : "—"}</strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Batch & Expiry */}
+                  <div className="text-left px-1 min-w-[110px] shrink-0">
+                    <div className={cn(
+                      "text-xs font-bold uppercase tracking-wide",
+                      expired ? "text-red-600 font-extrabold" : expSoon ? "text-amber-600" : "text-slate-900"
+                    )}>
+                      {expired ? `EXPIRED: ${formatExpiryDisplay(batchMed.expiry).toUpperCase()}` : `EXPIRY: ${formatExpiryDisplay(batchMed.expiry).toUpperCase()}`}
+                    </div>
+                    <div className="text-[11px] text-slate-600 font-mono">
+                      BATCH: {batchMed.batch}
+                    </div>
+                  </div>
+
+                  {/* Pricing */}
+                  <div className="text-right pl-1 min-w-[110px] shrink-0">
+                    <div className="font-bold text-slate-900 text-sm tabular-nums">
+                      ₹{Number(batchMed.mrp).toFixed(2)} <span className="text-[10px] text-slate-500">MRP</span>
+                    </div>
+                    {pRate > 0 && (
+                      <div className="text-xs tabular-nums text-emerald-600 font-semibold mt-0.5">
+                        ₹{pRate.toFixed(2)} (₹{profitDiff.toFixed(2)} profit)
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBatchSelectMatches(null)}>
+              Cancel
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <div className="flex-1 flex flex-col xl:flex-row gap-3 p-3 min-h-0 bg-[#F4F7FB]">
         {/* ── MAIN BILLING COLUMN ── */}
-        <div className="space-y-1.5 min-w-0">
+        <div className="flex-1 flex flex-col space-y-2.5 min-w-0">
 
           {/* 1. Header meta & Customer Info Card */}
           <Card className="p-3.5 bg-white shadow-xs border-slate-200">
@@ -1423,14 +1661,31 @@ function BillingPage() {
                     ref={searchInputRef}
                     autoFocus
                     className={cn(
-                      "pl-10 pr-9 h-11 text-sm bg-white border-slate-300 rounded-lg transition-all",
+                      "pl-10 pr-16 h-11 text-sm bg-white border-slate-300 rounded-lg transition-all",
                       "focus-visible:ring-2 focus-visible:ring-emerald-500/20 focus-visible:border-emerald-600",
                     )}
                     placeholder="Search medicine name, brand, composition or scan barcode..."
                     value={query}
-                    onChange={(e) => setQuery(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setQuery(val);
+                      setSelectedIndex(0);
+                      if (val.trim().length > 0) {
+                        setIsSearchOpen(true);
+                      } else {
+                        setIsSearchOpen(false);
+                      }
+                    }}
+                    onFocus={() => {
+                      if (query.trim().length > 0) setIsSearchOpen(true);
+                    }}
                     onKeyDown={handleSearchKeyDown}
                   />
+                  {isSearchingDb && (
+                    <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 text-[10px] text-emerald-600 font-medium">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    </div>
+                  )}
                   {query && (
                     <button
                       type="button"
@@ -1447,16 +1702,6 @@ function BillingPage() {
                   )}
                 </div>
 
-                {/* Barcode Button */}
-                {f.barcode && (
-                  <Button
-                    variant="outline"
-                    className="h-11 px-3.5 gap-1.5 font-medium border-slate-300 text-slate-700 hover:bg-slate-50 shrink-0"
-                    onClick={() => setScanOpen(true)}
-                  >
-                    <ScanBarcode className="h-4 w-4 text-emerald-600" /> Barcode
-                  </Button>
-                )}
 
                 {/* Hold Button */}
                 <Popover>
@@ -1519,7 +1764,17 @@ function BillingPage() {
 
                     {exactMatches.length === 0 ? (
                       <div className="p-4 text-center text-xs text-muted-foreground">
-                        No direct matches found. Try another medicine name, brand or barcode.
+                        {isSearchingDb ? (
+                          <div className="flex items-center justify-center gap-2 py-2 text-emerald-600 font-medium">
+                            <Loader2 className="h-4 w-4 animate-spin" /> Searching inventory database...
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-semibold text-slate-700">No direct matches for "{query.trim()}"</p>
+                            <p className="mt-0.5 text-slate-400 text-[11px]">Try brand name, composition (e.g. Paracetamol), batch or scan barcode.</p>
+                            {dbError && <p className="mt-1 text-red-500 font-mono text-[10px]">{dbError}</p>}
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="space-y-1">
@@ -1529,7 +1784,7 @@ function BillingPage() {
                           const isSelected = selectedIndex === idx;
                           const expired = isMedicineExpired(m.expiry);
                           const expSoon = isMedicineExpiringSoon(m.expiry);
-                          const locationText = formatLocationDisplay(m);
+                          const locationText = formatLocationDisplay(m, storageRules);
 
                           return (
                             <div
@@ -1566,15 +1821,16 @@ function BillingPage() {
                                 </div>
                               </div>
 
-                              {/* Batch & Expiry Column (Combined 2-line for compact fit) */}
-                              <div className="text-left px-1 w-20 shrink-0">
-                                <div className="text-[10px] text-slate-400 uppercase font-semibold">Batch / Exp</div>
-                                <div className="font-semibold text-xs text-slate-800 font-mono truncate" title={m.batch}>{m.batch}</div>
+                              {/* Batch & Expiry Column */}
+                              <div className="text-left px-1 min-w-[110px] shrink-0">
                                 <div className={cn(
-                                  "text-[10px] whitespace-nowrap",
-                                  expired ? "text-red-600 font-bold" : expSoon ? "text-amber-600" : "text-slate-500"
+                                  "text-xs font-bold uppercase tracking-wide whitespace-nowrap",
+                                  expired ? "text-red-600 font-extrabold" : expSoon ? "text-amber-600" : "text-slate-900"
                                 )}>
-                                  {formatExpiryDisplay(m.expiry)}
+                                  {expired ? `EXPIRED: ${formatExpiryDisplay(m.expiry).toUpperCase()}` : `EXPIRY: ${formatExpiryDisplay(m.expiry).toUpperCase()}`}
+                                </div>
+                                <div className="text-[11px] text-slate-600 font-mono truncate" title={m.batch}>
+                                  BATCH: {m.batch}
                                 </div>
                               </div>
 
@@ -1603,25 +1859,34 @@ function BillingPage() {
                               </div>
 
                               {/* Location Badge Column */}
-                              <div className="hidden sm:block text-left px-1 w-20 shrink-0">
-                                <div className="text-[10px] text-slate-400 uppercase font-semibold">Location</div>
+                              <div className="text-left px-1 min-w-[95px] shrink-0">
+                                <div className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">Rack / Box</div>
                                 {locationText !== "Location not assigned" ? (
-                                  <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-mono bg-blue-50 text-blue-700 border border-blue-200 truncate max-w-full" title={locationText}>
-                                    <MapPin className="h-2.5 w-2.5 text-blue-500 shrink-0" /> {locationText}
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 truncate max-w-full" title={locationText}>
+                                    <MapPin className="h-3 w-3 text-blue-600 shrink-0" /> {locationText}
                                   </span>
                                 ) : (
-                                  <span className="text-[10px] text-slate-400 italic">Unassigned</span>
+                                  <span className="text-xs text-slate-400 italic">Unassigned</span>
                                 )}
                               </div>
 
-                              {/* MRP Column (Pack-wise) */}
-                              <div className="text-right pl-1 pr-1 w-20 shrink-0">
+                              {/* Pricing Column */}
+                              <div className="text-right pl-1 pr-1 min-w-[130px] shrink-0">
                                 <div className="font-bold text-slate-900 text-sm tabular-nums whitespace-nowrap">
-                                  ₹{Number(m.mrp).toFixed(2)}
+                                  ₹{Number(m.mrp).toFixed(2)} <span className="text-[11px] font-semibold text-slate-600">MRP</span>
                                 </div>
-                                <div className="text-[10px] text-slate-500 whitespace-nowrap">
-                                  / {pInfo.packLabel || "Pack"}
-                                </div>
+                                {(() => {
+                                  const pRate = Number(m.new_rate !== undefined && m.new_rate !== 0 ? m.new_rate : m.cost) || 0;
+                                  const profitDiff = Math.max(0, Number(m.mrp) - pRate);
+                                  return pRate > 0 ? (
+                                    <div className="text-xs tabular-nums whitespace-nowrap mt-0.5">
+                                      <span className="text-slate-600 font-medium">₹{pRate.toFixed(2)}</span>{" "}
+                                      <span className="text-emerald-600 font-semibold">(₹{profitDiff.toFixed(2)} )</span>
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] text-slate-400 italic">Purchase rate —</div>
+                                  );
+                                })()}
                               </div>
 
                               <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
@@ -1656,7 +1921,7 @@ function BillingPage() {
                           const isSelected = selectedIndex === overallIndex;
                           const expired = isMedicineExpired(alt.expiry);
                           const expSoon = isMedicineExpiringSoon(alt.expiry);
-                          const locationText = formatLocationDisplay(alt);
+                          const locationText = formatLocationDisplay(alt, storageRules);
 
                           return (
                             <div
@@ -1692,14 +1957,15 @@ function BillingPage() {
                               </div>
 
                               {/* Batch & Expiry Column */}
-                              <div className="text-left px-1 w-20 shrink-0">
-                                <div className="text-[10px] text-slate-400 uppercase font-semibold">Batch / Exp</div>
-                                <div className="font-semibold text-xs text-slate-800 font-mono truncate" title={alt.batch}>{alt.batch}</div>
+                              <div className="text-left px-1 min-w-[110px] shrink-0">
                                 <div className={cn(
-                                  "text-[10px] whitespace-nowrap",
-                                  expired ? "text-red-600 font-bold" : expSoon ? "text-amber-600" : "text-slate-500"
+                                  "text-xs font-bold uppercase tracking-wide whitespace-nowrap",
+                                  expired ? "text-red-600 font-extrabold" : expSoon ? "text-amber-600" : "text-slate-900"
                                 )}>
-                                  {formatExpiryDisplay(alt.expiry)}
+                                  {expired ? `EXPIRED: ${formatExpiryDisplay(alt.expiry).toUpperCase()}` : `EXPIRY: ${formatExpiryDisplay(alt.expiry).toUpperCase()}`}
+                                </div>
+                                <div className="text-[11px] text-slate-600 font-mono truncate" title={alt.batch}>
+                                  BATCH: {alt.batch}
                                 </div>
                               </div>
 
@@ -1728,25 +1994,34 @@ function BillingPage() {
                               </div>
 
                               {/* Location */}
-                              <div className="hidden sm:block text-left px-1 w-20 shrink-0">
-                                <div className="text-[10px] text-slate-400 uppercase font-semibold">Location</div>
+                              <div className="text-left px-1 min-w-[95px] shrink-0">
+                                <div className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">Rack / Box</div>
                                 {locationText !== "Location not assigned" ? (
-                                  <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-mono bg-blue-50 text-blue-700 border border-blue-200 truncate max-w-full" title={locationText}>
-                                    <MapPin className="h-2.5 w-2.5 text-blue-500 shrink-0" /> {locationText}
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 truncate max-w-full" title={locationText}>
+                                    <MapPin className="h-3 w-3 text-blue-600 shrink-0" /> {locationText}
                                   </span>
                                 ) : (
-                                  <span className="text-[10px] text-slate-400 italic">Unassigned</span>
+                                  <span className="text-xs text-slate-400 italic">Unassigned</span>
                                 )}
                               </div>
 
-                              {/* MRP Column (Pack-wise) */}
-                              <div className="text-right pl-1 pr-1 w-20 shrink-0">
+                              {/* Pricing Column */}
+                              <div className="text-right pl-1 pr-1 min-w-[130px] shrink-0">
                                 <div className="font-bold text-slate-900 text-sm tabular-nums whitespace-nowrap">
-                                  ₹{Number(alt.mrp).toFixed(2)}
+                                  ₹{Number(alt.mrp).toFixed(2)} <span className="text-[11px] font-semibold text-slate-600">MRP</span>
                                 </div>
-                                <div className="text-[10px] text-slate-500 whitespace-nowrap">
-                                  / {pInfo.packLabel || "Pack"}
-                                </div>
+                                {(() => {
+                                  const pRate = Number(alt.new_rate !== undefined && alt.new_rate !== 0 ? alt.new_rate : alt.cost) || 0;
+                                  const profitDiff = Math.max(0, Number(alt.mrp) - pRate);
+                                  return pRate > 0 ? (
+                                    <div className="text-xs tabular-nums whitespace-nowrap mt-0.5">
+                                      <span className="text-slate-600 font-medium">₹{pRate.toFixed(2)}</span>{" "}
+                                      <span className="text-emerald-600 font-semibold">(₹{profitDiff.toFixed(2)} profit)</span>
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] text-slate-400 italic">Purchase rate —</div>
+                                  );
+                                })()}
                               </div>
 
                               <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
@@ -1817,9 +2092,9 @@ function BillingPage() {
                   <TableRow className="border-b border-slate-200 text-slate-600 text-xs font-semibold">
                     <TableHead className="w-8 text-center p-2">#</TableHead>
                     <TableHead className="min-w-0 p-2 text-left">Medicine Details</TableHead>
-                    <TableHead className="w-24 p-2 text-left">Batch / Exp</TableHead>
+                    <TableHead className="w-28 p-2 text-left">Expiry / Batch</TableHead>
                     <TableHead className="w-14 text-center p-2">Stock</TableHead>
-                    <TableHead className="w-14 text-center p-2">Qty</TableHead>
+                    <TableHead className="w-20 text-center p-2">Qty</TableHead>
                     <TableHead className="w-16 text-right p-2">Price</TableHead>
                     {f.gst && <TableHead className="w-12 text-center p-2">GST</TableHead>}
                     <TableHead className="w-16 text-right p-2">Total</TableHead>
@@ -1830,7 +2105,7 @@ function BillingPage() {
                   {items.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={f.gst ? 9 : 8} className="text-center py-16 text-slate-400">
-                        <Search className="h-8 w-8 mx-auto mb-2 text-slate-300" />
+                        <Boxes className="h-12 w-12 mx-auto mb-2 text-slate-300" />
                         <div className="font-medium text-slate-600 text-sm">No items added to bill</div>
                         <div className="text-xs text-slate-400 mt-0.5">Search medicine name, composition or scan barcode above.</div>
                       </TableCell>
@@ -1870,45 +2145,96 @@ function BillingPage() {
                             )}
                           </TableCell>
 
-                          {/* 3. Batch / Expiry */}
+                          {/* 3. Expiry / Batch */}
                           <TableCell className="py-2 px-2">
-                            <div className="font-semibold text-slate-800 font-mono text-xs truncate" title={it.batch}>{it.batch}</div>
-                            <div className="text-[11px] text-slate-500 whitespace-nowrap">{formatExpiryDisplay(it.expiry)}</div>
+                            <div className={cn(
+                              "text-xs font-bold uppercase tracking-wide whitespace-nowrap",
+                              isMedicineExpired(it.expiry) ? "text-red-600 font-extrabold" : isMedicineExpiringSoon(it.expiry) ? "text-amber-600" : "text-slate-900"
+                            )}>
+                              {isMedicineExpired(it.expiry) ? `EXPIRED: ${formatExpiryDisplay(it.expiry).toUpperCase()}` : `EXPIRY: ${formatExpiryDisplay(it.expiry).toUpperCase()}`}
+                            </div>
+                            <div className="text-[11px] text-slate-600 font-mono truncate" title={it.batch}>
+                              BATCH: {it.batch}
+                            </div>
                           </TableCell>
 
                           {/* 4. Stock (Number only) */}
                           <TableCell className="text-center py-2 px-1">
-                            <span className="inline-flex items-center justify-center min-w-[30px] px-1.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <span className={cn(
+                              "inline-flex items-center justify-center min-w-[30px] px-1.5 py-0.5 rounded-full text-xs font-bold border",
+                              it.stock <= 0
+                                ? "bg-red-50 text-red-700 border-red-200"
+                                : it.stock < it.qty
+                                  ? "bg-amber-50 text-amber-700 border-amber-300"
+                                  : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            )}>
                               {it.stock}
                             </span>
                           </TableCell>
 
-                          {/* 5. Qty (Units) Direct Clean Input */}
+                          {/* 5. Qty (Units) Direct Clean Input + Shortage Warning */}
                           <TableCell className="text-center py-2 px-1">
-                            <div className="flex items-center justify-center">
+                            <div className="flex flex-col items-center justify-center">
                               <Input
                                 id={`qty-input-${it.id}`}
-                                type="number"
-                                min={1}
-                                value={it.qty || ""}
+                                type="text"
+                                inputMode="numeric"
+                                value={qtyInputs[it.id] !== undefined ? qtyInputs[it.id] : String(it.qty || "")}
                                 onFocus={(e) => e.target.select()}
                                 onChange={(e) => {
-                                  const val = parseInt(e.target.value, 10);
-                                  if (!isNaN(val)) updateItemQty(it.id, Math.max(1, val));
+                                  const val = e.target.value;
+                                  if (val === "" || /^\d+$/.test(val)) {
+                                    setQtyInputs((prev) => ({ ...prev, [it.id]: val }));
+                                    if (val !== "") {
+                                      const num = parseInt(val, 10);
+                                      if (!isNaN(num) && num > 0) {
+                                        updateItemQty(it.id, num);
+                                      }
+                                    }
+                                  }
                                 }}
                                 onBlur={() => {
-                                  if (!it.qty || it.qty < 1) updateItemQty(it.id, 1);
+                                  const raw = qtyInputs[it.id];
+                                  if (raw !== undefined) {
+                                    const num = parseInt(raw, 10);
+                                    const finalQty = !isNaN(num) && num > 0 ? num : 1;
+                                    setQtyInputs((prev) => {
+                                      const next = { ...prev };
+                                      delete next[it.id];
+                                      return next;
+                                    });
+                                    updateItemQty(it.id, finalQty);
+                                  }
                                 }}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter") {
                                     e.preventDefault();
-                                    if (!it.qty || it.qty < 1) updateItemQty(it.id, 1);
+                                    const raw = qtyInputs[it.id];
+                                    const num = parseInt(raw ?? String(it.qty), 10);
+                                    const finalQty = !isNaN(num) && num > 0 ? num : 1;
+                                    setQtyInputs((prev) => {
+                                      const next = { ...prev };
+                                      delete next[it.id];
+                                      return next;
+                                    });
+                                    updateItemQty(it.id, finalQty);
                                     searchInputRef.current?.focus();
                                     searchInputRef.current?.select();
                                   }
                                 }}
-                                className="h-7 w-12 text-center font-bold text-xs border border-emerald-500 rounded-md focus-visible:ring-emerald-500 focus-visible:border-emerald-600 bg-white shadow-xs [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                className={cn(
+                                  "h-7 w-14 text-center font-bold text-xs rounded-md shadow-xs [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none",
+                                  it.qty > it.stock
+                                    ? "border-2 border-red-500 text-red-700 bg-red-50 focus-visible:ring-red-500 focus-visible:border-red-600"
+                                    : "border border-emerald-500 bg-white focus-visible:ring-emerald-500 focus-visible:border-emerald-600"
+                                )}
                               />
+                              {it.qty > it.stock && (
+                                <div className="mt-1 text-[10px] font-bold text-red-600 leading-tight whitespace-nowrap bg-red-50 px-1 py-0.5 rounded border border-red-200">
+                                  <div>Avail: {it.stock}</div>
+                                  <div>Shortage: {it.stock - it.qty}</div>
+                                </div>
+                              )}
                             </div>
                           </TableCell>
 
@@ -2071,7 +2397,7 @@ function BillingPage() {
                 <hr className="border-border/60 my-2" />
                 <div className="flex items-center justify-between pt-0.5">
                   <span className="font-bold text-foreground text-base">Grand Total</span>
-                  <span className="text-3xl font-extrabold text-emerald-500 tracking-tight tabular-nums">
+                  <span className="text-3xl font-extrabold text-[#00A86B] tracking-tight tabular-nums">
                     ₹{totals.grand.toLocaleString("en-IN")}
                   </span>
                 </div>
@@ -2139,6 +2465,12 @@ function BillingPage() {
 
             {/* Action buttons on tablet */}
             <div className="space-y-2">
+              {items.some((it) => it.qty > it.stock) && (
+                <div className="rounded-xl border border-red-300 bg-red-50 p-2.5 text-xs text-red-700 font-semibold flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+                  <span>One or more items exceed available stock. Adjust quantity to proceed.</span>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <Button className="h-11 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm rounded-xl cursor-pointer" onClick={saveBill}>
                   <Save className="h-4 w-4 mr-1.5" /> Save
@@ -2163,7 +2495,7 @@ function BillingPage() {
         </div>
 
         {/* ── RIGHT SIDEBAR (Desktop Fixed, right-0 top-16 bottom-0, without move) ── */}
-        <div className="hidden xl:flex fixed right-0 top-16 bottom-0 w-[320px] bg-card border-l border-border flex-col gap-3 p-4 pt-0 overflow-hidden z-30 shadow-xs">
+        <div className="hidden xl:flex w-[320px] shrink-0 flex-col gap-2.5">
 
           {/* Bill Summary */}
           <Card className="p-4 rounded-2xl bg-card border border-border shadow-xs shrink-0">
@@ -2297,6 +2629,12 @@ function BillingPage() {
 
           {/* Action Buttons */}
           <div className="space-y-2 shrink-0">
+            {items.some((it) => it.qty > it.stock) && (
+              <div className="rounded-xl border border-red-300 bg-red-50 p-2.5 text-xs text-red-700 font-semibold flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+                <span>One or more items exceed available stock. Adjust quantity to proceed.</span>
+              </div>
+            )}
             {/* Row 1: Save & Print */}
             <div className="grid grid-cols-2 gap-2">
               <Button

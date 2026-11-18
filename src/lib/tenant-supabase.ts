@@ -41,7 +41,7 @@ type DbRow = {
   store_key: string;
   admin_name: string;
   admin_phone: string;
-  admin_password: string;
+  admin_password: string | null;
   features: Record<string, boolean>;
   active: boolean;
   created_at: string;
@@ -59,7 +59,7 @@ function rowToTenant(row: DbRow): Tenant {
     admin: {
       name: row.admin_name,
       phone: row.admin_phone,
-      password: row.admin_password,
+      password: row.admin_password ?? "",
     },
     // Merge DB flags on top of the type defaults so new flags always have a value
     features: { ...defaultFeatures(type), ...(row.features ?? {}) } as Features,
@@ -76,7 +76,9 @@ function tenantToRow(t: Tenant): DbRow {
     store_key: t.storeKey,
     admin_name: t.admin.name,
     admin_phone: t.admin.phone,
-    admin_password: t.admin.password,
+    // STRICT SECURITY: Plaintext password is NEVER saved in tenants table.
+    // Auth password hashes are exclusively managed in auth.users by Supabase.
+    admin_password: null,
     features: t.features as unknown as Record<string, boolean>,
     active: t.active,
     created_at: t.createdAt,

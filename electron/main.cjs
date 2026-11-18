@@ -1,5 +1,5 @@
 // RSP MediBill — Desktop Application Main Process
-const { app, BrowserWindow, Menu, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, shell, ipcMain, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -85,12 +85,32 @@ function waitForServer(url, timeoutMs = 30000) {
   });
 }
 
+const PREFERRED_PORT = 24876;
+function checkPortAvailable(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => {
+      srv.close(() => resolve(true));
+    });
+    srv.listen(port, '127.0.0.1');
+  });
+}
+
+async function getStableOrFreePort() {
+  try {
+    const isAvailable = await checkPortAvailable(PREFERRED_PORT);
+    if (isAvailable) return PREFERRED_PORT;
+  } catch (_) {}
+  return getFreePort();
+}
+
 async function startProductionServer() {
   if (serverProcess && !serverProcess.killed && currentServerUrl) {
     return currentServerUrl;
   }
 
-  const port = await getFreePort();
+  const port = await getStableOrFreePort();
 
   const candidates = [
     path.join(process.resourcesPath, 'app', '.output', 'server', 'index.mjs'),
@@ -165,8 +185,6 @@ function stopProductionServer() {
 }
 
 function renderDiagnosticErrorHtml(errorMessage) {
-  const logDir = app.getPath('userData');
-  const logFile = path.join(logDir, 'server.log');
   const escapedLogs = recentLogs.slice(-25).map(l => l.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')).join('\n');
   const escapedErr = (errorMessage || 'Unknown startup error').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -178,7 +196,7 @@ function renderDiagnosticErrorHtml(errorMessage) {
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 2rem; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; box-sizing: border-box; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; max-width: 720px; width: 100%; padding: 2rem; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); }
-    h1 { font-size: 1.5rem; color: #ef4444; margin: 0 0 1rem; display: flex; align-items: center; gap: 0.5rem; }
+    h1 { font-size: 1.5rem; color: #ef4444; margin: 0 0 1rem; }
     p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.25rem; }
     .log-box { background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: 1rem; font-family: monospace; font-size: 0.8rem; color: #cbd5e1; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow-y: auto; margin-bottom: 1.5rem; }
     .actions { display: flex; gap: 0.75rem; flex-wrap: wrap; }
@@ -204,6 +222,114 @@ function renderDiagnosticErrorHtml(errorMessage) {
 </html>`;
 }
 
+async function createWindow() {
+  const appIcon = (process.platform === 'win32' && fs.existsSync(path.join(__dirname, 'icon.ico')))
+    ? path.join(__dirname, 'icon.ico')
+    : path.join(__dirname, 'icon.png');
+
+  mainWindow = new BrowserWindow({
+    width: 1366,
+    height: 820,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'RSP MediBill',
+    icon: appIcon,
+    frame: false, // Frameless custom Windows title bar
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+    },
+    backgroundColor: '#003B6F',
+    show: false,
+    autoHideMenuBar: true,
+  });
+
+  // --- Lifecycle event logging ---
+  mainWindow.once('ready-to-show', () => {
+    logMessage('BrowserWindow ready-to-show fired — showing window now');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  mainWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
+    logMessage('[Renderer:' + level + '] ' + message + ' (' + sourceId + ':' + line + ')');
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    logMessage('webContents did-finish-load');
+    // Safety: if ready-to-show didn't fire (race condition), show now
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      logMessage('Window was not visible after did-finish-load — showing now (fallback)');
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    logMessage('webContents did-fail-load: [' + errorCode + '] ' + errorDescription + ' on ' + validatedURL + ' (mainFrame=' + isMainFrame + ')');
+    // Show the window anyway so the user sees the error
+    if (isMainFrame && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+  });
+
+  mainWindow.webContents.on('render-process-gone', (event, details) => {
+    logMessage('Renderer process gone: ' + JSON.stringify(details));
+  });
+
+  mainWindow.webContents.on('unresponsive', () => {
+    logMessage('Renderer became unresponsive');
+  });
+
+  mainWindow.webContents.on('responsive', () => {
+    logMessage('Renderer became responsive again');
+  });
+
+    mainWindow.on('show', () => {
+    logMessage('BrowserWindow show event fired — window is now visible');
+  });
+
+  mainWindow.on('maximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window-maximize-changed', true);
+    }
+  });
+
+  mainWindow.on('unmaximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window-maximize-changed', false);
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    logMessage('BrowserWindow closed');
+    mainWindow = null;
+  });
+
+  // --- Load the app URL ---
+  await loadAppIntoWindow();
+
+  // Absolute last-resort safety: show window after 8s no matter what
+  // This handles cases where ready-to-show never fires (e.g. page load stuck)
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      logMessage('Safety timeout (8s) triggered — force-showing the window');
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  }, 8000);
+
+  // Handle external links safely
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url);
+    return { action: 'deny' };
+  });
+}
+
 async function loadAppIntoWindow() {
   let targetUrl = 'http://localhost:5173';
 
@@ -213,7 +339,15 @@ async function loadAppIntoWindow() {
     } catch (err) {
       logMessage('FATAL: Could not start production server: ' + err.stack);
       const html = renderDiagnosticErrorHtml(err.message);
-      await mainWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+      try {
+        await mainWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+      } catch (loadErr) {
+        logMessage('Could not load diagnostic page: ' + loadErr.message);
+        // Force show anyway
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show();
+        }
+      }
       return;
     }
   }
@@ -221,54 +355,14 @@ async function loadAppIntoWindow() {
   logMessage('Loading application URL into BrowserWindow: ' + targetUrl);
   try {
     await mainWindow.loadURL(targetUrl);
+    logMessage('loadURL completed successfully');
   } catch (err) {
-    logMessage('Error loading URL: ' + err.message);
+    logMessage('Error loading URL (' + targetUrl + '): ' + err.message);
+    // Show the window so user sees whatever partial content or error is there
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+    }
   }
-}
-
-async function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1366,
-    height: 820,
-    minWidth: 1024,
-    minHeight: 680,
-    title: 'RSP MediBill',
-    icon: path.join(__dirname, 'icon.png'),
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-    },
-    backgroundColor: '#ffffff',
-    show: false,
-    autoHideMenuBar: false,
-  });
-
-  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
-    logMessage('webContents did-fail-load: [' + errorCode + '] ' + errorDescription + ' on ' + validatedURL);
-  });
-
-  mainWindow.webContents.on('render-process-gone', (event, details) => {
-    logMessage('Renderer process gone: ' + JSON.stringify(details));
-  });
-
-  await loadAppIntoWindow();
-
-  mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
-    mainWindow.focus();
-  });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
-
-  // Handle external links safely
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
-    return { action: 'deny' };
-  });
 }
 
 function buildMenu() {
@@ -328,7 +422,11 @@ function buildMenu() {
           label: 'View Diagnostic Logs',
           click: () => {
             const logFile = path.join(app.getPath('userData'), 'server.log');
-            if (fs.existsSync(logFile)) shell.showItemInFolder(logFile);
+            if (fs.existsSync(logFile)) {
+              shell.showItemInFolder(logFile);
+            } else {
+              shell.openPath(app.getPath('userData'));
+            }
           },
         },
         {
@@ -340,21 +438,41 @@ function buildMenu() {
   ];
 
   const menu = Menu.buildFromTemplate(template);
-  Menu.setApplicationMenu(menu);
+  Menu.setApplicationMenu(null);
 }
 
 // IPC Handlers
 ipcMain.on('window-minimize', () => {
-  if (mainWindow) mainWindow.minimize();
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
 });
 ipcMain.on('window-maximize', () => {
-  if (mainWindow) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   }
 });
 ipcMain.on('window-close', () => {
-  if (mainWindow) mainWindow.close();
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+});
+ipcMain.handle('window-is-maximized', () => {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow.isMaximized() : false;
+});
+ipcMain.on('window-print', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.print();
+});
+ipcMain.on('window-reload', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
+});
+ipcMain.on('window-devtools', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.toggleDevTools();
+});
+ipcMain.on('window-exit', () => {
+  app.quit();
+});
+ipcMain.on('open-external', (_event, url) => {
+  if (url && typeof url === 'string') {
+    shell.openExternal(url);
+  }
 });
 ipcMain.on('retry-startup', async () => {
   logMessage('Retrying startup requested by renderer...');
@@ -367,6 +485,78 @@ ipcMain.on('open-log-folder', () => {
     shell.showItemInFolder(logFile);
   } else {
     shell.openPath(app.getPath('userData'));
+  }
+});
+
+// --- Secure Authentication Session Persistence (safeStorage) ---
+const SESSION_FILE = path.join(app.getPath('userData'), 'auth_session.enc');
+
+ipcMain.handle('auth-save-session', async (_event, sessionData) => {
+  try {
+    if (!sessionData) return { success: false, error: 'No session data' };
+    const jsonStr = JSON.stringify(sessionData);
+    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(jsonStr);
+      fs.writeFileSync(SESSION_FILE, encrypted);
+      logMessage('Session securely encrypted with safeStorage and persisted to disk');
+    } else {
+      const b64 = Buffer.from(jsonStr, 'utf8').toString('base64');
+      fs.writeFileSync(SESSION_FILE, b64, 'utf8');
+      logMessage('safeStorage not available; persisted encoded session fallback');
+    }
+    return { success: true };
+  } catch (err) {
+    logMessage('Error saving session: ' + err.message);
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('auth-get-session', async () => {
+  try {
+    if (!fs.existsSync(SESSION_FILE)) {
+      return null;
+    }
+    const raw = fs.readFileSync(SESSION_FILE);
+    let jsonStr = '';
+    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+      try {
+        jsonStr = safeStorage.decryptString(raw);
+      } catch (_) {
+        const text = raw.toString('utf8');
+        try {
+          jsonStr = Buffer.from(text, 'base64').toString('utf8');
+        } catch {
+          jsonStr = text;
+        }
+      }
+    } else {
+      const text = raw.toString('utf8');
+      try {
+        jsonStr = Buffer.from(text, 'base64').toString('utf8');
+      } catch {
+        jsonStr = text;
+      }
+    }
+
+    if (!jsonStr) return null;
+    const session = JSON.parse(jsonStr);
+    return session;
+  } catch (err) {
+    logMessage('Error reading session: ' + err.message);
+    return null;
+  }
+});
+
+ipcMain.handle('auth-clear-session', async () => {
+  try {
+    if (fs.existsSync(SESSION_FILE)) {
+      fs.unlinkSync(SESSION_FILE);
+      logMessage('Persisted session file cleared');
+    }
+    return { success: true };
+  } catch (err) {
+    logMessage('Error clearing session: ' + err.message);
+    return { success: false, error: err.message };
   }
 });
 

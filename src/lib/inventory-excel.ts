@@ -400,10 +400,15 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
   const keys = Object.keys(firstRow);
   const cleanKey = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-  const findKey = (candidates: string[]): string | undefined => {
+  const findKey = (candidates: string[], excludeSubstrings: string[] = []): string | undefined => {
+    for (const cand of candidates) {
+      const exact = keys.find((k) => cleanKey(k) === cand);
+      if (exact) return exact;
+    }
     return keys.find((k) => {
       const c = cleanKey(k);
-      return candidates.some((cand) => c.includes(cand) || cand.includes(c));
+      if (excludeSubstrings.some((ex) => c.includes(ex))) return false;
+      return candidates.some((cand) => c.includes(cand));
     });
   };
 
@@ -416,17 +421,17 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
   const typeKey = findKey(["type", "types", "medicinetype", "dosageform", "form"]);
   const hsnKey = findKey(["hsncode", "hsn", "hsnsac", "sac"]);
   const gstKey = findKey(["gst", "gstpercent", "taxpercent", "taxrate", "tax"]);
-  const packKey = findKey(["pack", "packsize", "packing", "pkg"]);
+  const packKey = findKey(["packsize", "packing", "pkg", "pack"], ["purchase", "mrp", "rate", "cost", "gst", "tax"]);
   const batchKey = findKey(["batch", "batchno", "batchnumber", "lot"]);
   const expiryKey = findKey(["expiry", "expirydate", "exp", "expdate"]);
-  const mrpKey = findKey(["mrp", "maxretailprice", "retailprice", "packmrp"]);
-  const costKey = findKey(["prate", "purchaseprice", "purchaserate", "cost", "rate", "costprice"]);
-  const qtyPacksKey = findKey(["qtyparks", "qtypacks", "packsqty", "qty", "packs", "quantity"]);
-  const extraQtyKey = findKey(["extraqty", "extra", "looseqty", "loose", "extraunits"]);
-  const stockKey = findKey(["stock", "stockbaseunits", "baseunits", "totalunits", "totalstock"]);
+  const mrpKey = findKey(["mrp", "maxretailprice", "retailprice", "packmrp", "sellingprice"], ["purchase", "cost", "prate"]);
+  const costKey = findKey(["purchaserate", "purchaseprice", "prate", "costprice", "cost", "rate"], ["mrp", "retail", "sale", "tax", "gst"]);
+  const qtyPacksKey = findKey(["qtypacks", "qtyparks", "packsqty", "qty", "quantity", "packs"], ["extra", "loose", "free", "bonus", "packsize", "packing", "pkg", "size"]);
+  const extraQtyKey = findKey(["extraqty", "qtyextra", "looseqty", "freeqty", "extraunits", "extra", "loose"], ["packsize"]);
+  const stockKey = findKey(["stockbaseunits", "baseunits", "totalunits", "totalstock", "stock"], ["extra", "loose", "packsize"]);
   const unitKey = findKey(["unit", "units", "uom", "sellingunit", "baseunit"]);
-  const rackKey = findKey(["rack", "rackno", "shelf", "shelfno", "location"]);
-  const boxKey = findKey(["box", "boxno", "bin", "binno"]);
+  const rackKey = findKey(["rackno", "shelfno", "rack", "shelf", "location"], ["box", "bin"]);
+  const boxKey = findKey(["boxno", "binno", "box", "bin"], ["rack", "shelf"]);
 
   const result: ParsedImportRow[] = [];
 
@@ -477,6 +482,8 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
         extraQty: rawExtra,
         importedStock: rawStock,
         unit,
+        rack,
+        box_no,
         source: "Excel",
       },
       i
@@ -512,33 +519,40 @@ export function parseMedicinePastedText(rawText: string): ParsedImportRow[] {
   const cleanHeader = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
   const headers = headerRow.map(cleanHeader);
 
-  const findIdx = (cands: string[]): number => {
-    return headers.findIndex((h) => cands.some((c) => h.includes(c) || c.includes(h)));
+  const findIdx = (candidates: string[], excludeSubstrings: string[] = []): number => {
+    for (const cand of candidates) {
+      const exactIdx = headers.findIndex((h) => h === cand);
+      if (exactIdx !== -1) return exactIdx;
+    }
+    return headers.findIndex((h) => {
+      if (excludeSubstrings.some((ex) => h.includes(ex))) return false;
+      return candidates.some((cand) => h.includes(cand));
+    });
   };
 
   const nameIdx = findIdx(["itemname", "medicinename", "productname", "medicine", "product", "name"]);
   const isHeader = nameIdx !== -1;
   const dataRows = isHeader ? rows.slice(1) : rows;
 
-  const supplierIdx = isHeader ? findIdx(["supplier", "distributor", "party", "vendor"]) : -1;
-  const invIdx = isHeader ? findIdx(["invoiceno", "invoice", "billno", "invno"]) : -1;
+  const supplierIdx = isHeader ? findIdx(["supplier", "suppliername", "distributor", "party", "vendor", "wholesaler"]) : -1;
+  const invIdx = isHeader ? findIdx(["invoiceno", "invoice", "billno", "invno", "invoicenumber"]) : -1;
   const dateIdx = isHeader ? findIdx(["supplierdate", "invoicedate", "billdate", "date"]) : -1;
-  const mfrIdx = isHeader ? findIdx(["manufacturer", "mfr", "company", "make"]) : -1;
-  const drugIdx = isHeader ? findIdx(["drugname", "composition", "generic", "salt"]) : -1;
-  const typeIdx = isHeader ? findIdx(["type", "types", "dosageform", "form"]) : -1;
-  const hsnIdx = isHeader ? findIdx(["hsn", "hsncode", "sac"]) : -1;
-  const packIdx = isHeader ? findIdx(["pack", "packsize", "packing"]) : -1;
-  const batchIdx = isHeader ? findIdx(["batch", "batchno", "lot"]) : -1;
-  const expIdx = isHeader ? findIdx(["expiry", "exp", "expdate"]) : -1;
-  const mrpIdx = isHeader ? findIdx(["mrp", "retailprice", "price"]) : -1;
-  const costIdx = isHeader ? findIdx(["prate", "purchaseprice", "purchaserate", "cost", "rate"]) : -1;
-  const gstIdx = isHeader ? findIdx(["gst", "tax"]) : -1;
-  const qtyPacksIdx = isHeader ? findIdx(["qtyparks", "qtypacks", "qty", "packs", "quantity"]) : -1;
-  const extraQtyIdx = isHeader ? findIdx(["extraqty", "extra", "looseqty", "loose"]) : -1;
-  const stockIdx = isHeader ? findIdx(["stock", "stockbaseunits", "baseunits"]) : -1;
-  const unitIdx = isHeader ? findIdx(["unit", "units", "uom", "sellingunit"]) : -1;
-  const rackIdx = isHeader ? findIdx(["rack", "rackno", "shelf", "location"]) : -1;
-  const boxIdx = isHeader ? findIdx(["box", "boxno", "bin"]) : -1;
+  const mfrIdx = isHeader ? findIdx(["manufacturer", "mfr", "company", "mfg", "brand", "make"]) : -1;
+  const drugIdx = isHeader ? findIdx(["drugname", "composition", "drugnamecomposition", "generic", "genericname", "salt"]) : -1;
+  const typeIdx = isHeader ? findIdx(["type", "types", "dosageform", "form", "medicinetype"]) : -1;
+  const hsnIdx = isHeader ? findIdx(["hsn", "hsncode", "hsnsac", "sac"]) : -1;
+  const packIdx = isHeader ? findIdx(["packsize", "packing", "pkg", "pack"], ["purchase", "mrp", "rate", "cost", "gst", "tax"]) : -1;
+  const batchIdx = isHeader ? findIdx(["batch", "batchno", "batchnumber", "lot"]) : -1;
+  const expIdx = isHeader ? findIdx(["expiry", "expirydate", "exp", "expdate"]) : -1;
+  const mrpIdx = isHeader ? findIdx(["mrp", "maxretailprice", "retailprice", "packmrp", "price"], ["purchase", "cost", "prate"]) : -1;
+  const costIdx = isHeader ? findIdx(["purchaserate", "purchaseprice", "prate", "costprice", "cost", "rate"], ["mrp", "retail", "sale", "tax", "gst"]) : -1;
+  const gstIdx = isHeader ? findIdx(["gst", "gstpercent", "taxpercent", "taxrate", "tax"]) : -1;
+  const qtyPacksIdx = isHeader ? findIdx(["qtypacks", "qtyparks", "packsqty", "qty", "quantity", "packs"], ["extra", "loose", "free", "bonus", "packsize", "packing", "pkg", "size"]) : -1;
+  const extraQtyIdx = isHeader ? findIdx(["extraqty", "qtyextra", "looseqty", "freeqty", "extraunits", "extra", "loose"], ["packsize"]) : -1;
+  const stockIdx = isHeader ? findIdx(["stockbaseunits", "baseunits", "totalunits", "totalstock", "stock"], ["extra", "loose", "packsize"]) : -1;
+  const unitIdx = isHeader ? findIdx(["unit", "units", "uom", "sellingunit", "baseunit"]) : -1;
+  const rackIdx = isHeader ? findIdx(["rackno", "shelfno", "rack", "shelf", "location"], ["box", "bin"]) : -1;
+  const boxIdx = isHeader ? findIdx(["boxno", "binno", "box", "bin"], ["rack", "shelf"]) : -1;
 
   const actualNameIdx = isHeader ? nameIdx : 0;
   const results: ParsedImportRow[] = [];
@@ -588,6 +602,8 @@ export function parseMedicinePastedText(rawText: string): ParsedImportRow[] {
         extraQty: rawExtra,
         importedStock: rawStock,
         unit,
+        rack,
+        box_no,
         source: "Pasted",
       },
       idx

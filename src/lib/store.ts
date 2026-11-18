@@ -56,6 +56,7 @@ import {
 import {
   sb_fetchSales,
   sb_insertSale,
+  sb_updateSale,
   sb_updateSaleStatus,
   sb_deleteSale,
 } from "@/lib/sales-supabase";
@@ -99,8 +100,17 @@ import {
   sb_insertPurchaseReturn,
   sb_deletePurchaseReturn,
 } from "@/lib/purchase-returns-supabase";
+import {
+  sb_fetchStockAdjustments,
+  sb_insertStockAdjustment,
+  sb_bulkInsertStockAdjustments,
+  sb_approveStockAdjustmentRpc,
+  sb_rejectStockAdjustmentStatus,
+  isValidUuid,
+} from "@/lib/stock-adjustments-supabase";
 import { DEFAULT_BARCODE_LABEL_SETTINGS, type BarcodeLabelSettings } from "@/lib/barcode-settings";
 import type { TenantBackupPayload } from "@/lib/gdrive-backup";
+import { getUser } from "@/lib/auth";
 
 
 export type { Medicine };
@@ -130,6 +140,7 @@ export type Supplier = {
 export type Employee = {
   id: string;
   name: string;
+  email?: string;
   role: string;
   phone: string;
   salary: number;
@@ -258,6 +269,36 @@ export type PurchaseReturn = {
   processedByName: string;
   items: PurchaseReturnItem[];
   createdAt: string;
+};
+
+export type StockAdjustment = {
+  id: string;
+  tenantId?: string;
+  adjustmentNo: string;
+  medicineId: string;
+  medicineName: string;
+  manufacturer?: string;
+  batch: string;
+  expiry: string;
+  previousStock: number;
+  adjustmentQty: number; // positive for excess (+), negative for shortage (-)
+  newStock: number;
+  adjustmentType: "excess" | "shortage";
+  reason: string;
+  requestedBy: string;
+  requestedByName: string;
+  requestedAt: string;
+  approvedBy?: string | null;
+  approvedByName?: string | null;
+  approvedAt?: string | null;
+  rejectedBy?: string | null;
+  rejectedByName?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string | null;
+  status: "pending" | "approved" | "rejected";
+  appliedToStock: boolean;
+  createdAt: string;
+  updatedAt: string;
 };
 
 export type PrinterSettings = {
@@ -405,6 +446,7 @@ export type State = {
   purchases: Purchase[];
   salesReturns: SalesReturn[];
   purchaseReturns: PurchaseReturn[];
+  stockAdjustments: StockAdjustment[];
   printer: PrinterSettings;
   audit: AuditEntry[];
   held: HeldBill[];
@@ -442,6 +484,7 @@ const DEMO: State = {
   purchases: SEED_PURCHASES,
   salesReturns: [],
   purchaseReturns: [],
+  stockAdjustments: [],
   printer: DEFAULT_PRINTER,
   audit: [],
   held: [],
@@ -457,7 +500,7 @@ const EMPTY: State = {
   storageSettings: DEFAULT_STORAGE_SETTINGS,
   storageRules: DEFAULT_STORAGE_RULES,
   medicines: [], customers: [], suppliers: [], employees: [], sales: [],
-  purchases: [], salesReturns: [], purchaseReturns: [], printer: DEFAULT_PRINTER, audit: [], held: [],
+  purchases: [], salesReturns: [], purchaseReturns: [], stockAdjustments: [], printer: DEFAULT_PRINTER, audit: [], held: [],
   financeEntries: [], attendance: [], salaryPayments: [],
   loans: [],
   gstProfile: DEFAULT_GST_PROFILE,
@@ -498,6 +541,7 @@ function load(): State {
       loans: parsed.loans ?? [],
       salesReturns: parsed.salesReturns ?? [],
       purchaseReturns: [], // Supabase is the primary and only persistent data source
+      stockAdjustments: parsed.stockAdjustments ?? [],
       gstProfile: { ...DEFAULT_GST_PROFILE, ...(parsed.gstProfile ?? {}) },
       customCategories: {
         income: parsed.customCategories?.income ?? [],
@@ -526,20 +570,24 @@ function persist() {
 }
 function emit() { listeners.forEach((l) => l()); }
 
-function getCurrentTenantId(): string {
-  if (typeof window === "undefined") return "T001";
+export function getCurrentTenantId(): string {
+  if (typeof window === "undefined") return "";
   try {
-    const raw = localStorage.getItem("rsp_auth_user") ?? sessionStorage.getItem("rsp_auth_user");
+    const raw = sessionStorage.getItem("rsp_auth_user") ?? localStorage.getItem("rsp_auth_user");
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed?.tenantId) return parsed.tenantId;
+      if (parsed?.tenantId && typeof parsed.tenantId === "string" && parsed.tenantId.trim()) {
+        return parsed.tenantId.trim();
+      }
     }
   } catch {}
   try {
-    return getActiveTenant().id;
-  } catch {
-    return "T001";
-  }
+    const active = getActiveTenant();
+    if (active?.id && active.id !== "T001") {
+      return active.id;
+    }
+  } catch {}
+  return "";
 }
 
 
@@ -591,21 +639,22 @@ export async function syncMedicinesFromSupabase(tenantId?: string): Promise<Medi
   return state.medicines;
 }
 
-export async function syncCustomersFromSupabase(tenantId?: string): Promise<Customer[]> {
+export async function syncCustomersFromSupabase(tenantId?: string): Promise<{ customers: Customer[]; error: string | null }> {
   const tid = tenantId || getCurrentTenantId();
-  if (!tid) return state.customers;
+  if (!tid) return { customers: state.customers, error: "Tenant ID required" };
   try {
     const { customers, error } = await sb_fetchCustomers(tid);
     if (!error && Array.isArray(customers)) {
       setState((s) => {
         s.customers = customers;
       });
-      return customers;
+      return { customers, error: null };
     }
-  } catch (err) {
+    return { customers: state.customers, error: error || "Failed to fetch customers" };
+  } catch (err: any) {
     console.error("[store] syncCustomers error:", err);
+    return { customers: state.customers, error: err?.message || "Sync failed" };
   }
-  return state.customers;
 }
 
 export async function syncSuppliersFromSupabase(tenantId?: string): Promise<Supplier[]> {
@@ -642,21 +691,26 @@ export async function syncPurchasesFromSupabase(tenantId?: string): Promise<Purc
   return state.purchases;
 }
 
-export async function syncSalesFromSupabase(tenantId?: string): Promise<Sale[]> {
+export async function syncSalesFromSupabase(tenantId?: string): Promise<{ sales: Sale[]; error: string | null }> {
   const tid = tenantId || getCurrentTenantId();
-  if (!tid) return state.sales;
+  if (!tid) return { sales: state.sales, error: "Tenant ID required" };
   try {
     const { sales, error } = await sb_fetchSales(tid);
-    if (!error && Array.isArray(sales)) {
+    if (error) {
+      console.warn("[store] syncSales fetch warning:", error);
+      return { sales: state.sales, error };
+    }
+    if (Array.isArray(sales)) {
       setState((s) => {
         s.sales = sales;
       });
-      return sales;
+      return { sales, error: null };
     }
-  } catch (err) {
+  } catch (err: any) {
     console.error("[store] syncSales error:", err);
+    return { sales: state.sales, error: err?.message || "Sync failed" };
   }
-  return state.sales;
+  return { sales: state.sales, error: null };
 }
 
 export async function syncFinanceEntriesFromSupabase(tenantId?: string): Promise<FinanceEntry[]> {
@@ -843,6 +897,23 @@ export async function syncPurchaseReturnsFromSupabase(tenantId?: string): Promis
   return state.purchaseReturns;
 }
 
+export async function syncStockAdjustmentsFromSupabase(tenantId?: string): Promise<StockAdjustment[]> {
+  const tid = tenantId || getCurrentTenantId();
+  if (!tid) return state.stockAdjustments;
+  try {
+    const { adjustments, error } = await sb_fetchStockAdjustments(tid);
+    if (!error && Array.isArray(adjustments)) {
+      setState((s) => {
+        s.stockAdjustments = adjustments;
+      });
+      return state.stockAdjustments;
+    }
+  } catch (err) {
+    console.error("[store] syncStockAdjustments error:", err);
+  }
+  return state.stockAdjustments;
+}
+
 export function hydrate() {
   if (hydrated || typeof window === "undefined") return;
   state = load();
@@ -863,6 +934,7 @@ export function hydrate() {
   syncAuditLogsFromSupabase().catch(() => {});
   syncSalesReturnsFromSupabase().catch(() => {});
   syncPurchaseReturnsFromSupabase().catch(() => {});
+  syncStockAdjustmentsFromSupabase().catch(() => {});
 }
 
 /** Re-read data after switching business (tenant). */
@@ -884,6 +956,7 @@ export function reloadStore() {
   syncAuditLogsFromSupabase().catch(() => {});
   syncSalesReturnsFromSupabase().catch(() => {});
   syncPurchaseReturnsFromSupabase().catch(() => {});
+  syncStockAdjustmentsFromSupabase().catch(() => {});
 }
 function subscribe(cb: () => void) { listeners.add(cb); return () => listeners.delete(cb); }
 
@@ -998,7 +1071,18 @@ export function nextProductCode(name: string, company?: string): string {
 }
 
 export const actions = {
-    syncStorageRules(tenantId?: string) {
+  audit: audit,
+  mergeMedicines(newMeds: Medicine[]) {
+    if (!Array.isArray(newMeds) || newMeds.length === 0) return;
+    setState((s) => {
+      const map = new Map(s.medicines.map((m) => [m.id, m]));
+      for (const m of newMeds) {
+        map.set(m.id, m);
+      }
+      s.medicines = Array.from(map.values()).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    });
+  },
+  syncStorageRules(tenantId?: string) {
     return syncStorageRulesFromSupabase(tenantId);
   },
   async saveStorageRule(rule: StorageRule): Promise<{ error: string | null; rule?: StorageRule }> {
@@ -1381,6 +1465,9 @@ export const actions = {
   },
   async addCustomer(c: Omit<Customer, "id" | "createdAt" | "balance"> & { balance?: number }): Promise<{ customer: Customer; error: string | null }> {
     const tid = getCurrentTenantId();
+    if (!tid) {
+      return { customer: {} as Customer, error: "Shop tenant session required. Please log in." };
+    }
     const created: Customer = {
       ...c,
       id: "C" + Date.now().toString().slice(-6),
@@ -1392,20 +1479,36 @@ export const actions = {
     });
     audit({ actor: "system", action: "customer.add", module: "Customers", target: created.name, detail: `Phone: ${created.phone || "—"} · Balance: ₹${created.balance}` });
     const { error } = await sb_insertCustomer(tid, created);
-    return { customer: created, error };
+    if (error) {
+      // Rollback optimistic addition on Supabase error
+      setState((s) => {
+        s.customers = s.customers.filter((x) => x.id !== created.id);
+      });
+      return { customer: created, error };
+    }
+    return { customer: created, error: null };
   },
   async updateCustomer(id: string, patch: Partial<Customer>): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
+    if (!tid) return { error: "Shop tenant session required." };
+    const prev = state.customers.find((x) => x.id === id);
     setState((s) => {
       const i = s.customers.findIndex((x) => x.id === id);
       if (i >= 0) s.customers[i] = { ...s.customers[i], ...patch };
     });
     audit({ actor: "system", action: "customer.update", module: "Customers", target: id, detail: JSON.stringify(patch) });
     const { error } = await sb_updateCustomer(tid, id, patch);
+    if (error && prev) {
+      setState((s) => {
+        const i = s.customers.findIndex((x) => x.id === id);
+        if (i >= 0) s.customers[i] = prev;
+      });
+    }
     return { error };
   },
   async bulkAddCustomers(list: (Omit<Customer, "id" | "createdAt" | "balance"> & { balance?: number })[]): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
+    if (!tid) return { error: "Shop tenant session required." };
     const createdList: Customer[] = [];
     setState((s) => {
       list.forEach((c, i) => {
@@ -1416,13 +1519,24 @@ export const actions = {
     });
     audit({ actor: "system", action: "customer.add", module: "Customers", target: `${list.length} customers (bulk)` });
     const { error } = await sb_bulkInsertCustomers(tid, createdList);
+    if (error) {
+      const createdIds = new Set(createdList.map((x) => x.id));
+      setState((s) => {
+        s.customers = s.customers.filter((x) => !createdIds.has(x.id));
+      });
+    }
     return { error };
   },
   async deleteCustomer(id: string): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
+    if (!tid) return { error: "Shop tenant session required." };
+    const prev = state.customers.find((c) => c.id === id);
     setState((s) => { s.customers = s.customers.filter((c) => c.id !== id); });
     audit({ actor: "system", action: "customer.delete", module: "Customers", target: id });
     const { error } = await sb_deleteCustomer(tid, id);
+    if (error && prev) {
+      setState((s) => { s.customers.push(prev); });
+    }
     return { error };
   },
 
@@ -1455,8 +1569,8 @@ export const actions = {
     return { error };
   },
 
-  addEmployee(e: Omit<Employee, "id" | "createdAt">, actor?: { id: string; name: string }): Employee {
-    const id = "E" + (100 + state.employees.length + 1).toString().padStart(3, "0");
+  addEmployee(e: Omit<Employee, "id" | "createdAt"> & { id?: string }, actor?: { id: string; name: string }): Employee {
+    const id = e.id || ("E" + (100 + state.employees.length + 1).toString().padStart(3, "0"));
     const rec: Employee = { ...e, id, active: e.active ?? true, createdAt: new Date().toISOString() };
     setState((s) => { s.employees.unshift(rec); });
     audit({ actor: actorLabel(actor), action: "employee.add", target: id, detail: `${rec.name} · ${rec.role}` });
@@ -1717,12 +1831,19 @@ export const actions = {
     audit({ actor: actorLabel(actor), action: "bill.save", target: record.id, detail: `₹${record.grand} · ${record.payment}` });
 
     const { error } = await sb_insertSale(tid, record);
+    if (error) {
+      // Transactional safety: roll back local state if remote database insert failed
+      setState((s) => {
+        s.sales = s.sales.filter((x) => x.id !== record.id);
+      });
+      return { sale: record, error };
+    }
     for (const item of modifiedMeds) {
       sb_updateMedicine(tid, item.id, { stock: item.stock }).catch((err) =>
         console.error("[store] saveSale stock deduction failed:", err)
       );
     }
-    return { sale: record, error };
+    return { sale: record, error: null };
   },
   async cancelSale(id: string, actor?: { id: string; name: string }): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
@@ -1750,6 +1871,140 @@ export const actions = {
       );
     }
     return { error };
+  },
+
+  /**
+   * Edit/Update Sale Invoice (Shop Admin only).
+   */
+  async updateSale(
+    id: string,
+    patch: {
+      customerName?: string;
+      phone?: string;
+      doctor?: string;
+      payment?: string;
+      items: SaleItem[];
+      disc?: number;
+    },
+    actor?: { id?: string; name?: string; role?: string }
+  ): Promise<{ error: string | null; sale?: Sale }> {
+    const actorRole = (actor?.role || "").trim().toLowerCase();
+    const isAuthorized = actorRole === "shop admin" || actorRole === "admin";
+    if (!isAuthorized) {
+      return { error: "Unauthorized: Only Shop Admin can edit sales invoices." };
+    }
+
+    const curState = state;
+    const existing = curState.sales.find((x: Sale) => x.id === id);
+    if (!existing) {
+      return { error: `Sale invoice ${id} not found.` };
+    }
+    if (existing.status === "cancelled") {
+      return { error: `Cannot edit cancelled invoice ${id}.` };
+    }
+
+    // Check if sales returns exist for this invoice
+    const hasReturns = state.salesReturns.some((r: SalesReturn) => r.originalSaleId === id);
+    if (hasReturns) {
+      return { error: `Cannot edit invoice ${id} because it has existing sales returns.` };
+    }
+
+    // Calculate stock changes:
+    const tid = getCurrentTenantId();
+    const medicineStockChanges: Map<string, number> = new Map();
+
+    existing.items.forEach((it: SaleItem) => {
+      const units = Number((it as any).totalUnits !== undefined ? (it as any).totalUnits : it.qty) || 0;
+      const m = curState.medicines.find((x: Medicine) => (it.id && x.id === it.id) || (x.name === it.name && x.batch === it.batch))
+        ?? curState.medicines.find((x: Medicine) => x.name === it.name);
+      if (m) {
+        medicineStockChanges.set(m.id, (medicineStockChanges.get(m.id) || 0) + units);
+      }
+    });
+
+    for (const it of patch.items) {
+      const units = Number((it as any).totalUnits !== undefined ? (it as any).totalUnits : it.qty) || 0;
+      const m = curState.medicines.find((x: Medicine) => (it.id && x.id === it.id) || (x.name === it.name && x.batch === it.batch))
+        ?? curState.medicines.find((x: Medicine) => x.name === it.name);
+      if (m) {
+        const currentNet = medicineStockChanges.get(m.id) || 0;
+        const available = m.stock + currentNet;
+        if (units > available) {
+          return { error: `Insufficient stock for ${it.name} (Batch: ${it.batch}). Available: ${available}, Requested: ${units}` };
+        }
+        medicineStockChanges.set(m.id, currentNet - units);
+      }
+    }
+
+    // Recalculate totals
+    let subtotal = 0;
+    let totalGst = 0;
+    const computedItems = patch.items.map((it: SaleItem) => {
+      const qty = Number((it as any).totalUnits !== undefined ? (it as any).totalUnits : it.qty) || 1;
+      const rate = Number((it as any).unitMrp !== undefined ? (it as any).unitMrp : it.mrp) || 0;
+      const gstPercent = Number(it.gst) || 0;
+      const discount = Number(it.discount) || 0;
+      const itemSub = qty * rate;
+      const itemTotal = Math.max(0, itemSub - discount);
+      subtotal += itemSub;
+      const taxable = itemTotal / (1 + gstPercent / 100);
+      totalGst += (itemTotal - taxable);
+      return {
+        ...it,
+        qty,
+        mrp: rate,
+        discount,
+        total: Math.round(itemTotal * 100) / 100,
+      };
+    });
+
+    const discountAmount = Number(patch.disc !== undefined ? patch.disc : existing.disc) || 0;
+    const grandTotal = Math.max(0, Math.round(subtotal - discountAmount));
+
+    const updatedSale: Sale = {
+      ...existing,
+      customerName: patch.customerName !== undefined ? patch.customerName.trim() : existing.customerName,
+      phone: patch.phone !== undefined ? patch.phone.trim() : existing.phone,
+      doctor: patch.doctor !== undefined ? patch.doctor.trim() : existing.doctor,
+      payment: patch.payment !== undefined ? patch.payment : existing.payment,
+      items: computedItems,
+      sub: Math.round(subtotal * 100) / 100,
+      disc: discountAmount,
+      gst: Math.round(totalGst * 100) / 100,
+      grand: grandTotal,
+    };
+
+    const updatedMedicines: { id: string; stock: number }[] = [];
+    setState((s) => {
+      const idx = s.sales.findIndex((x) => x.id === id);
+      if (idx !== -1) {
+        s.sales[idx] = updatedSale;
+      }
+      medicineStockChanges.forEach((delta, medId) => {
+        const med = s.medicines.find((m) => m.id === medId);
+        if (med) {
+          med.stock += delta;
+          updatedMedicines.push({ id: med.id, stock: med.stock });
+        }
+      });
+    });
+
+    audit({
+      actor: actorLabel(actor ? { id: actor.id || "admin", name: actor.name || "Admin" } : undefined),
+      action: "sale.edit",
+      module: "Billing",
+      target: id,
+      detail: `Invoice ${id} edited. Grand: ₹${grandTotal}. Prev: ₹${existing.grand}`,
+    });
+
+    const { error: sbErr } = await sb_updateSale(tid, updatedSale);
+    for (const m of updatedMedicines) {
+      sb_updateMedicine(tid, m.id, { stock: m.stock }).catch((err) =>
+        console.error("[store] updateSale stock update failed:", err)
+      );
+    }
+
+    return { error: sbErr, sale: updatedSale };
   },
   async deleteSale(id: string): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
@@ -2030,7 +2285,311 @@ export const actions = {
     return { error };
   },
 
+  syncStockAdjustments(tenantId?: string) {
+    return syncStockAdjustmentsFromSupabase(tenantId);
+  },
 
+  async createStockAdjustment(
+    payload: {
+      medicineId: string;
+      medicineName: string;
+      manufacturer?: string;
+      batch: string;
+      expiry: string;
+      previousStock: number;
+      adjustmentQty: number;
+      newStock: number;
+      adjustmentType: "excess" | "shortage";
+      reason: string;
+    },
+    actor?: { id: string; name: string; role?: string },
+  ): Promise<{ adj: StockAdjustment; error: string | null }> {
+    const res = await this.createBulkStockAdjustments([payload], actor);
+    return { adj: res.created[0] || ({} as StockAdjustment), error: res.error };
+  },
+
+  async createBulkStockAdjustments(
+    items: Array<{
+      medicineId: string;
+      medicineName: string;
+      manufacturer?: string;
+      batch: string;
+      expiry: string;
+      previousStock: number;
+      adjustmentQty: number;
+      newStock: number;
+      adjustmentType: "excess" | "shortage";
+      reason: string;
+    }>,
+    actor?: { id: string; authUid?: string; name: string; role?: string },
+  ): Promise<{ created: StockAdjustment[]; error: string | null }> {
+    const tid = getCurrentTenantId();
+    if (!tid) return { created: [], error: "Tenant ID required" };
+    if (!items || items.length === 0) return { created: [], error: "No items to adjust" };
+
+    const now = new Date().toISOString();
+    const authUser = getUser();
+    const candidateUuid = (actor?.authUid || authUser?.authUid || "").trim();
+    const requesterUuid = isValidUuid(candidateUuid) ? candidateUuid : "";
+    const requesterName = (actor?.name || authUser?.name || "Employee").trim();
+
+    const created: StockAdjustment[] = items.map((payload, idx) => {
+      const id = "ADJ" + Date.now().toString().slice(-8) + idx;
+      const adjustmentNo = "STK-ADJ-" + Math.floor(100000 + Math.random() * 900000);
+      const safeQty = Math.max(1, Math.abs(Math.trunc(payload.adjustmentQty)));
+      return {
+        id,
+        tenantId: tid,
+        adjustmentNo,
+        medicineId: payload.medicineId,
+        medicineName: payload.medicineName,
+        manufacturer: payload.manufacturer || "",
+        batch: payload.batch || "",
+        expiry: payload.expiry || "",
+        previousStock: Math.trunc(payload.previousStock),
+        adjustmentQty: safeQty, // strictly positive whole number
+        newStock: Math.trunc(payload.newStock),
+        adjustmentType: payload.adjustmentType,
+        reason: payload.reason,
+        requestedBy: requesterUuid,
+        requestedByName: requesterName,
+        requestedAt: now,
+        approvedBy: null,
+        approvedByName: null,
+        approvedAt: null,
+        rejectedBy: null,
+        rejectedByName: null,
+        rejectedAt: null,
+        rejectionReason: null,
+        // Policy: Submissions always enter pending status. Never auto-approve upon submission.
+        status: "pending" as const,
+        appliedToStock: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+
+    // Persist to Supabase first!
+    const { error: insertError } = await sb_bulkInsertStockAdjustments(tid, created);
+    if (insertError) {
+      console.error("[store] createBulkStockAdjustments server insert failed:", insertError);
+      return { created: [], error: insertError };
+    }
+
+    // Update local state ONLY on successful Supabase persistence (no silent local-only fallback)
+    setState((s) => {
+      s.stockAdjustments = [...created, ...(s.stockAdjustments || [])];
+    });
+
+    // Audit log
+    audit({
+      actor: actorLabel(actor),
+      action: "stock.adjustment_requested",
+      module: "Inventory",
+      target: created.length === 1 ? created[0].adjustmentNo : `${created.length} adjustments`,
+      detail: created.length === 1
+        ? `Requested ${created[0].adjustmentType} of ${created[0].adjustmentQty} for ${created[0].medicineName} (${created[0].batch}). Previous: ${created[0].previousStock}, New: ${created[0].newStock}. Reason: ${created[0].reason}`
+        : `Submitted bulk stock adjustment request for ${created.length} medicines/batches for approval.`,
+    });
+
+    return { created, error: null };
+  },
+
+  async approveStockAdjustment(
+    id: string,
+    approver: { id: string; authUid?: string; name: string; role?: string },
+    options?: { forceStale?: boolean },
+  ): Promise<{ success: boolean; error: string | null; isStale?: boolean; adj?: StockAdjustment }> {
+    const tid = getCurrentTenantId();
+    if (!tid) return { success: false, error: "Tenant ID required" };
+
+    const role = (approver?.role || "").toUpperCase();
+    const isSuperAdmin = role === "SUPERADMIN" || (approver as any)?.isSuperAdmin;
+    const isAdmin = !isSuperAdmin && (role === "ADMIN" || role === "OWNER" || role === "SHOP_ADMIN" || role === "SHOP ADMIN");
+
+    if (!isAdmin) {
+      return { success: false, error: "Only authorized Shop Admin can approve stock adjustments" };
+    }
+
+    const currentAdj = (state.stockAdjustments || []).find((a) => a.id === id);
+    if (!currentAdj) {
+      return { success: false, error: "Stock adjustment not found" };
+    }
+
+    // Idempotency: Never update stock twice for the same adjustment!
+    if (currentAdj.status === "approved" || currentAdj.appliedToStock) {
+      return { success: false, error: "Adjustment has already been approved and applied to stock" };
+    }
+    if (currentAdj.status === "rejected") {
+      return { success: false, error: "Cannot approve an already rejected adjustment" };
+    }
+
+    // Find medicine to validate stock and check stale status
+    const med = state.medicines.find((m) => m.id === currentAdj.medicineId && currentAdj.medicineId)
+      ?? state.medicines.find((m) => m.name.toLowerCase() === currentAdj.medicineName.toLowerCase() && m.batch === currentAdj.batch)
+      ?? state.medicines.find((m) => m.name.toLowerCase() === currentAdj.medicineName.toLowerCase());
+
+    if (!med) {
+      return { success: false, error: "Target medicine record not found in inventory" };
+    }
+
+    const signedQty = currentAdj.adjustmentType === "excess" ? currentAdj.adjustmentQty : -currentAdj.adjustmentQty;
+
+    // Negative stock prevention (signedQty handles positive integer adjustment_qty; also guard med.stock + currentAdj.adjustmentQty < 0)
+    if (med.stock + signedQty < 0 || med.stock + currentAdj.adjustmentQty < 0) {
+      return {
+        success: false,
+        error: `Insufficient stock: adjustment would reduce stock below 0 (current: ${med.stock}, adjustment: ${signedQty})`,
+      };
+    }
+
+    // Stale stock detection: if stock changed since submission, require explicit review
+    if (!options?.forceStale && med.stock !== currentAdj.previousStock) {
+      return {
+        success: false,
+        error: `Stock changed after submission (was ${currentAdj.previousStock}, now ${med.stock}). Review required before approval.`,
+        isStale: true,
+      };
+    }
+
+    // Execute atomic server-side RPC approval (No direct client-side stock updates during approval)
+    const rpcRes = await sb_approveStockAdjustmentRpc(tid, id);
+    if (!rpcRes.success) {
+      return { success: false, error: rpcRes.error || "Approval rejected by server policy" };
+    }
+
+    const now = new Date().toISOString();
+    const finalNewStock = rpcRes.newStock !== undefined ? rpcRes.newStock : (med.stock + signedQty);
+
+    const updatedAdj: StockAdjustment = {
+      ...currentAdj,
+      status: "approved",
+      appliedToStock: true,
+      newStock: finalNewStock,
+      approvedBy: approver.authUid || approver.id,
+      approvedByName: approver.name,
+      approvedAt: now,
+      updatedAt: now,
+    };
+
+    // Reflect approved state in local memory mirror
+    setState((s) => {
+      s.stockAdjustments = (s.stockAdjustments || []).map((a) => (a.id === id ? updatedAdj : a));
+      let m = s.medicines.find((x) => x.id === med.id);
+      if (m) {
+        m.stock = finalNewStock;
+      }
+    });
+
+    audit({
+      actor: actorLabel(approver),
+      action: "stock.adjust.approve",
+      module: "Inventory",
+      target: currentAdj.adjustmentNo,
+      detail: `Approved ${currentAdj.adjustmentType} of ${currentAdj.adjustmentQty} for ${currentAdj.medicineName} (${currentAdj.batch}). Previous: ${currentAdj.previousStock}, Live: ${med.stock}, New: ${finalNewStock}`,
+    });
+
+    return { success: true, error: null, adj: updatedAdj };
+  },
+
+  async approveBulkStockAdjustments(
+    ids: string[],
+    approver: { id: string; authUid?: string; name: string; role?: string },
+    options?: { forceStale?: boolean },
+  ): Promise<{ approvedCount: number; errors: string[] }> {
+    let approvedCount = 0;
+    const errors: string[] = [];
+
+    for (const id of ids) {
+      const res = await this.approveStockAdjustment(id, approver, options);
+      if (res.success) {
+        approvedCount++;
+      } else if (res.error) {
+        errors.push(`${id}: ${res.error}`);
+      }
+    }
+    return { approvedCount, errors };
+  },
+
+  async rejectStockAdjustment(
+    id: string,
+    rejector: { id: string; authUid?: string; name: string; role?: string; reason?: string },
+  ): Promise<{ success: boolean; error: string | null; adj?: StockAdjustment }> {
+    const tid = getCurrentTenantId();
+    if (!tid) return { success: false, error: "Tenant ID required" };
+
+    const role = (rejector?.role || "").toUpperCase();
+    const isSuperAdmin = role === "SUPERADMIN" || (rejector as any)?.isSuperAdmin;
+    const isAdmin = !isSuperAdmin && (role === "ADMIN" || role === "OWNER" || role === "SHOP_ADMIN" || role === "SHOP ADMIN");
+
+    if (!isAdmin) {
+      return { success: false, error: "Only authorized Shop Admin can reject stock adjustments" };
+    }
+
+    const currentAdj = (state.stockAdjustments || []).find((a) => a.id === id);
+    if (!currentAdj) {
+      return { success: false, error: "Stock adjustment not found" };
+    }
+
+    if (currentAdj.status === "approved" || currentAdj.appliedToStock) {
+      return { success: false, error: "Cannot reject an already approved adjustment" };
+    }
+
+    // Execute server-side rejection in Supabase: status: "rejected", applied_to_stock: false
+    const { error: rejectError } = await sb_rejectStockAdjustmentStatus(tid, id, {
+      status: "rejected",
+      applied_to_stock: false,
+      rejected_by_name: rejector.name,
+      rejection_reason: rejector.reason || "Rejected by Shop Admin",
+    });
+
+    if (rejectError) {
+      return { success: false, error: rejectError };
+    }
+
+    const now = new Date().toISOString();
+    const updatedAdj: StockAdjustment = {
+      ...currentAdj,
+      status: "rejected",
+      rejectedBy: rejector.authUid || rejector.id,
+      rejectedByName: rejector.name,
+      rejectedAt: now,
+      rejectionReason: rejector.reason || "Rejected by Shop Admin",
+      updatedAt: now,
+    };
+
+    setState((s) => {
+      s.stockAdjustments = (s.stockAdjustments || []).map((a) => (a.id === id ? updatedAdj : a));
+    });
+
+    audit({
+      actor: actorLabel(rejector),
+      action: "stock.adjust.reject",
+      module: "Inventory",
+      target: currentAdj.adjustmentNo,
+      detail: `Rejected ${currentAdj.adjustmentNo} for ${currentAdj.medicineName}. Reason: ${rejector.reason || "Rejected by Shop Admin"}`,
+    });
+
+    return { success: true, error: null, adj: updatedAdj };
+  },
+
+  async rejectBulkStockAdjustments(
+    ids: string[],
+    rejector: { id: string; authUid?: string; name: string; role?: string; reason?: string },
+  ): Promise<{ rejectedCount: number; errors: string[] }> {
+    let rejectedCount = 0;
+    const errors: string[] = [];
+
+    for (const id of ids) {
+      const res = await this.rejectStockAdjustment(id, rejector);
+      if (res.success) {
+        rejectedCount++;
+      } else if (res.error) {
+        errors.push(`${id}: ${res.error}`);
+      }
+    }
+    return { rejectedCount, errors };
+  },
 
   holdBill(bill: Omit<HeldBill, "id" | "at">, actor?: { id: string; name: string }): HeldBill {
     const rec: HeldBill = {

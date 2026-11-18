@@ -68,8 +68,8 @@ function SuppliersPage() {
     });
 
     // Check distinct suppliers from purchases (which carry phone, GSTIN, address from OCR bill scan)
-    purchases.forEach((p) => {
-      const sup = (p.supplierName || "").trim();
+    purchases.forEach((p: any) => {
+      const sup = (p.supplierName || p.supplier || "").trim();
       if (sup) {
         const lower = sup.toLowerCase();
         if (!existingNames.has(lower)) {
@@ -123,15 +123,15 @@ function SuppliersPage() {
       stats.get(sup)!.medsCount += 1;
     });
 
-    purchases.forEach((p) => {
-      const sup = (p.supplierName || "").trim().toLowerCase();
+    purchases.forEach((p: any) => {
+      const sup = (p.supplierName || p.supplier || "").trim().toLowerCase();
       if (!sup) return;
       if (!stats.has(sup)) {
         stats.set(sup, { medsCount: 0, purchaseCount: 0, totalPurchaseVal: 0 });
       }
       const st = stats.get(sup)!;
       st.purchaseCount += 1;
-      st.totalPurchaseVal += Number(p.totalAmount || 0);
+      st.totalPurchaseVal += Number(p.totalAmount ?? p.total ?? 0);
     });
 
     return stats;

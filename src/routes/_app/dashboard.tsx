@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,16 +9,17 @@ import {
 } from "@/components/ui/select";
 import {
   IndianRupee, Receipt, ShoppingCart, TrendingUp, TrendingDown, Boxes, AlertTriangle, CalendarClock,
-  Users, Plus, Printer, DatabaseBackup, UserPlus, Pill, Truck, Wallet, CreditCard, Calendar,
+  Users, Plus, Printer, DatabaseBackup, UserPlus, Pill, Truck, Wallet, CreditCard, Calendar, RefreshCw, AlertCircle,
 } from "lucide-react";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import { actions, useStore, useHydrated } from "@/lib/store";
 import { useTenant, useFeatures, TYPE_COPY } from "@/lib/tenant";
+import { getUser } from "@/lib/auth";
 import { daysToExpiry } from "@/lib/expiry";
 import { parsePaymentAmounts } from "@/lib/payment-utils";
-import { parsePackInfo, formatStockBreakdown } from "@/lib/medicine-units";
+import { parsePackInfo, formatStockBreakdown, calculateUnitPurchaseRate } from "@/lib/medicine-units";
 
 export const Route = createFileRoute("/_app/dashboard")({
   head: () => ({
@@ -122,24 +123,47 @@ function Dashboard() {
   const salaryPayments = useStore((s) => s.salaryPayments);
   const printer = useStore((s) => s.printer);
   const tenant = useTenant();
+  const me = getUser();
   const f = useFeatures();
   const copy = TYPE_COPY[tenant.type];
+
+  const activeTenantId = (tenant?.id && tenant.id !== "T001" ? tenant.id : null) || (me?.tenantId && me.tenantId !== "T001" ? me.tenantId : null) || "";
 
   const [period, setPeriod] = useState<DashboardPeriod>("today");
   const [customFrom, setCustomFrom] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [customTo, setCustomTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [refreshing, setRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const loadDashboard = useCallback(async (isManual = false) => {
+    if (!activeTenantId) {
+      setFetchError("Shop authentication session required. Please log in.");
+      return;
+    }
+    if (isManual) setRefreshing(true);
+    setFetchError(null);
+    try {
+      await Promise.all([
+        actions.syncSales(activeTenantId),
+        actions.syncPurchases(activeTenantId),
+        actions.syncMedicines(activeTenantId),
+        actions.syncCustomers(activeTenantId),
+        actions.syncFinanceEntries(activeTenantId),
+        actions.syncSalaryPayments(activeTenantId),
+      ]);
+    } catch (err: any) {
+      setFetchError(err?.message || "Failed to synchronize dashboard metrics.");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [activeTenantId]);
 
   useEffect(() => {
-    actions.syncSales().catch(() => {});
-    actions.syncPurchases().catch(() => {});
-    actions.syncMedicines().catch(() => {});
-    actions.syncCustomers().catch(() => {});
-    actions.syncFinanceEntries().catch(() => {});
-    actions.syncSalaryPayments().catch(() => {});
-  }, []);
+    loadDashboard();
+  }, [loadDashboard]);
 
   const data = useMemo(() => {
-    const currentTid = tenant.id || "T001";
+    const currentTid = activeTenantId;
 
     // 1. Valid sales in period (exclude cancelled and held)
     const validSales = sales.filter((s) => s.status !== "cancelled" && s.status !== "held");
@@ -152,7 +176,7 @@ function Dashboard() {
     const periodPurchases = purchases.filter((p) => matchesPeriod(p.date, period, customFrom, customTo));
     const purchaseTotal = periodPurchases.reduce((sum, p) => sum + (Number(p.total) || 0), 0);
 
-    // 3. Manual expenses in period (exclude any auto-synced purchase/salary duplicates)
+    // 3. Manual expenses in period (actual recorded expenses, excluding purchases or salary duplicates)
     const periodManualExpenses = financeEntries.filter((fe) => {
       if (fe.tenantId && fe.tenantId !== currentTid) return false;
       return (
@@ -172,8 +196,8 @@ function Dashboard() {
     });
     const salaryExpenseTotal = periodSalaries.reduce((sum, sp) => sum + (Number(sp.amountPaid ?? sp.amount) || 0), 0);
 
-    // Total Expenses = Purchases + Manual expenses + Salary payments
-    const totalExpenses = purchaseTotal + manualExpenseTotal + salaryExpenseTotal;
+    // Actual recorded expenses = Manual expenses + Salary payments
+    const actualExpenses = manualExpenseTotal + salaryExpenseTotal;
 
     // 5. Manual income in period
     const periodManualIncome = financeEntries.filter((fe) => {
@@ -189,8 +213,57 @@ function Dashboard() {
     // Total Income = Sales Revenue + Manual income
     const totalIncome = revenue + manualIncomeTotal;
 
-    // Net Profit = Total Income - Total Expenses
-    const netProfit = totalIncome - totalExpenses;
+    // 6. Cost of Goods Sold (COGS) based on actual purchase cost of sold medicine batches
+    let totalCogs = 0;
+    let costMissing = false;
+    let totalSoldItems = 0;
+
+    periodSales.forEach((s) => {
+      (s.items || []).forEach((it) => {
+        totalSoldItems++;
+        const itQty = Number(it.qty) || 1;
+
+        // Try to match medicine by id, (name + batch), or name
+        const matchedMed = medicines.find((m) => m.id === it.id) ||
+          medicines.find((m) => m.name.toLowerCase() === it.name.toLowerCase() && m.batch.toLowerCase() === it.batch.toLowerCase()) ||
+          medicines.find((m) => m.name.toLowerCase() === it.name.toLowerCase());
+
+        let unitCost: number | null = null;
+        if (matchedMed) {
+          const packRate = Number(matchedMed.new_rate !== undefined && matchedMed.new_rate !== 0 ? matchedMed.new_rate : matchedMed.cost) || 0;
+          if (packRate > 0) {
+            const pInfo = parsePackInfo(matchedMed);
+            unitCost = calculateUnitPurchaseRate(packRate, pInfo.packSize);
+          }
+        }
+
+        if (unitCost === null) {
+          // Check purchases for matching medicine batch
+          for (const p of purchases) {
+            const pi = (p.items || []).find((pItem) =>
+              pItem.name.toLowerCase() === it.name.toLowerCase() &&
+              pItem.batch.toLowerCase() === it.batch.toLowerCase()
+            );
+            if (pi && Number(pi.rate) > 0) {
+              const pInfo = parsePackInfo({ pack: pi.pack, units: pi.units });
+              unitCost = calculateUnitPurchaseRate(Number(pi.rate), pInfo.packSize);
+              break;
+            }
+          }
+        }
+
+        if (unitCost !== null && unitCost > 0) {
+          totalCogs += unitCost * itQty;
+        } else {
+          costMissing = true;
+        }
+      });
+    });
+
+    const isProfitAvailable = totalSoldItems === 0 || !costMissing;
+    // Net Profit = (Sales Revenue - COGS) + Manual Income - Actual Expenses
+    // If cost data is unavailable, show null so UI displays "Unavailable" instead of falsely equating to Sales
+    const netProfit = isProfitAvailable ? Math.round(totalIncome - totalCogs - actualExpenses) : null;
 
     // 6. Payment breakdown for period sales (zero double counting; UPI strictly under ONLINE)
     let cashTotal = 0;
@@ -325,7 +398,8 @@ function Dashboard() {
       revenue,
       bills: periodSales.length,
       todayPurchase: purchaseTotal,
-      totalExpenses,
+      actualExpenses,
+      totalExpenses: actualExpenses,
       netProfit,
       outstandingLoans,
       paymentBreakdown: {
@@ -353,10 +427,22 @@ function Dashboard() {
       ? "This Month's"
       : "Period";
 
-  const stats = [
+  const stats: {
+    label: string;
+    value: string;
+    sub?: string;
+    icon: any;
+    tone: string;
+  }[] = [
     { label: `${periodLabel} Sales`, value: money(data.revenue), icon: IndianRupee, tone: "primary" },
-    { label: `${periodLabel} Expenses`, value: money(data.totalExpenses), icon: TrendingDown, tone: "warning" },
-    { label: `${periodLabel} Net Profit`, value: money(data.netProfit), icon: TrendingUp, tone: "primary" },
+    { label: `${periodLabel} Expenses`, value: money(data.actualExpenses), icon: TrendingDown, tone: "warning" },
+    {
+      label: `${periodLabel} Net Profit`,
+      value: data.netProfit !== null ? money(data.netProfit) : "Unavailable",
+      sub: data.netProfit === null ? "Cost data not configured" : undefined,
+      icon: TrendingUp,
+      tone: "primary",
+    },
     { label: "Customer Credit Due", value: money(data.outstandingLoans), icon: CreditCard, tone: "warning" },
     { label: `${periodLabel} Bills`, value: String(data.bills), icon: Receipt, tone: "info" },
     { label: `${periodLabel} Purchase`, value: money(data.todayPurchase), icon: ShoppingCart, tone: "info" },
@@ -416,7 +502,17 @@ function Dashboard() {
               : `${customFrom} to ${customTo}`}
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2 items-center">
+          <Button
+            variant="outline"
+            onClick={() => loadDashboard(true)}
+            disabled={refreshing}
+            className="gap-1.5"
+            title="Refresh dashboard metrics from database"
+          >
+            <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin text-primary" : ""}`} />
+            Refresh
+          </Button>
           <Button asChild><Link to="/"><Plus className="h-4 w-4 mr-1.5" /> New Bill</Link></Button>
           <Button asChild variant="outline"><Link to="/purchase"><Truck className="h-4 w-4 mr-1.5" /> Purchase</Link></Button>
           <Button asChild variant="outline"><Link to="/medicines"><Pill className="h-4 w-4 mr-1.5" /> Add {copy.item}</Link></Button>
@@ -425,6 +521,18 @@ function Dashboard() {
           <Button asChild variant="outline"><Link to="/backup"><DatabaseBackup className="h-4 w-4 mr-1.5" /> Backup</Link></Button>
         </div>
       </div>
+
+      {fetchError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
+            <span><strong>Database Sync Warning:</strong> {fetchError}</span>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => loadDashboard(true)} className="h-7 text-xs border-rose-300">
+            Retry
+          </Button>
+        </div>
+      )}
 
       {/* Stats Cards Grid */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -435,6 +543,7 @@ function Dashboard() {
             </div>
             <div className="mt-3 text-2xl font-semibold tracking-tight tabular-nums">{s.value}</div>
             <div className="text-xs text-muted-foreground">{s.label}</div>
+            {s.sub && <div className="text-[10px] text-amber-600 font-medium mt-0.5">{s.sub}</div>}
           </Card>
         ))}
       </div>

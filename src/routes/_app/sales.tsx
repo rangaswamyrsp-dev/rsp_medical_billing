@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,10 +10,15 @@ import {
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
-import { Printer, RotateCcw, Search, ShoppingCart, XCircle, Calendar, Filter } from "lucide-react";
-import { actions, useStore, type Sale } from "@/lib/store";
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription,
+} from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import { Printer, RotateCcw, Search, ShoppingCart, XCircle, Calendar, Filter, Pencil, Trash2, Loader2, AlertCircle } from "lucide-react";
+import { actions, useStore, type Sale, type SaleItem } from "@/lib/store";
 import { printReceipt } from "@/lib/print";
 import { getUser, CAN } from "@/lib/auth";
+import { useTenant } from "@/lib/tenant";
 import { toast } from "sonner";
 import { parsePaymentAmounts } from "@/lib/payment-utils";
 
@@ -182,6 +187,7 @@ function getSaleReturnInfo(s: Sale, returns: any[]) {
 export type ReturnStatusFilter = "all" | "completed" | "partially_returned" | "returned";
 
 function SalesPage() {
+  const tenant = useTenant();
   const sales = useStore((s) => s.sales);
   const salesReturns = useStore((s) => s.salesReturns);
   const medicines = useStore((s) => s.medicines);
@@ -193,15 +199,150 @@ function SalesPage() {
   const [customFrom, setCustomFrom] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [customTo, setCustomTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [me, setMe] = useState<ReturnType<typeof getUser>>(null);
+  const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const navigate = useNavigate();
+
+  const activeTenantId = (tenant?.id && tenant.id !== "T001" ? tenant.id : null) || (me?.tenantId && me.tenantId !== "T001" ? me.tenantId : null) || "";
+
+  const loadData = useCallback(async () => {
+    if (!activeTenantId) {
+      setLoading(false);
+      setFetchError("Shop authentication session required. Please log in to view sales.");
+      return;
+    }
+    setLoading(true);
+    setFetchError(null);
+    try {
+      const [salesRes] = await Promise.all([
+        actions.syncSales(activeTenantId),
+        actions.syncSalesReturns(activeTenantId),
+      ]);
+      if (salesRes?.error) {
+        setFetchError(salesRes.error);
+      }
+    } catch (err: any) {
+      setFetchError(err?.message || "Failed to load sales history from database.");
+    } finally {
+      setLoading(false);
+    }
+  }, [activeTenantId]);
 
   useEffect(() => {
     setMe(getUser());
-    actions.syncSales();
-    actions.syncSalesReturns();
-  }, []);
+    loadData();
+  }, [loadData]);
 
   const canCancel = me ? (CAN[me.role]?.cancelBill ?? true) : false;
+  const isShopAdmin = (me?.role as string) === "Shop Admin" || me?.role === "Admin";
+
+  // Edit Invoice state (Shop Admin only)
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editingSale, setEditingSale] = useState<Sale | null>(null);
+  const [editCustomerName, setEditCustomerName] = useState("");
+  const [editPhone, setEditPhone] = useState("");
+  const [editDoctor, setEditDoctor] = useState("");
+  const [editPayment, setEditPayment] = useState("cash");
+  const [editDiscount, setEditDiscount] = useState(0);
+  const [editItems, setEditItems] = useState<SaleItem[]>([]);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  function openEditModal(sale: Sale) {
+    setEditingSale(sale);
+    setEditCustomerName(sale.customerName || "");
+    setEditPhone(sale.phone || "");
+    setEditDoctor(sale.doctor || "");
+    setEditPayment(sale.payment || "cash");
+    setEditDiscount(Number(sale.disc) || 0);
+    setEditItems(
+      (sale.items || []).map((it) => ({
+        ...it,
+        qty: Number((it as any).totalUnits !== undefined ? (it as any).totalUnits : it.qty) || 1,
+        mrp: Number((it as any).unitMrp !== undefined ? (it as any).unitMrp : it.mrp) || 0,
+        discount: Number(it.discount) || 0,
+        total: Number(it.total) || 0,
+      }))
+    );
+    setEditModalOpen(true);
+  }
+
+  function updateEditItemQty(idx: number, qty: number) {
+    setEditItems((prev) =>
+      prev.map((it, i) => {
+        if (i !== idx) return it;
+        const newQty = Math.max(1, qty);
+        const itemSub = newQty * (it.mrp || 0);
+        const itemTotal = Math.max(0, itemSub - (it.discount || 0));
+        return { ...it, qty: newQty, total: Math.round(itemTotal * 100) / 100 };
+      })
+    );
+  }
+
+  function updateEditItemDiscount(idx: number, discount: number) {
+    setEditItems((prev) =>
+      prev.map((it, i) => {
+        if (i !== idx) return it;
+        const disc = Math.max(0, discount);
+        const itemSub = (it.qty || 1) * (it.mrp || 0);
+        const itemTotal = Math.max(0, itemSub - disc);
+        return { ...it, discount: disc, total: Math.round(itemTotal * 100) / 100 };
+      })
+    );
+  }
+
+  function removeEditItem(idx: number) {
+    if (editItems.length <= 1) {
+      toast.error("Invoice must have at least one medicine item.");
+      return;
+    }
+    setEditItems((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  const editTotals = useMemo(() => {
+    let sub = 0;
+    let gst = 0;
+    editItems.forEach((it) => {
+      const q = it.qty || 1;
+      const rate = it.mrp || 0;
+      const disc = it.discount || 0;
+      const lineSub = q * rate;
+      const lineTotal = Math.max(0, lineSub - disc);
+      sub += lineSub;
+      const taxable = lineTotal / (1 + (it.gst || 0) / 100);
+      gst += (lineTotal - taxable);
+    });
+    const grand = Math.max(0, Math.round(sub - editDiscount));
+    return { sub, gst, grand };
+  }, [editItems, editDiscount]);
+
+  async function handleSaveEdit() {
+    if (!editingSale) return;
+    if (editItems.length === 0) {
+      toast.error("Invoice must have at least one item.");
+      return;
+    }
+    setSavingEdit(true);
+    const res = await actions.updateSale(
+      editingSale.id,
+      {
+        customerName: editCustomerName,
+        phone: editPhone,
+        doctor: editDoctor,
+        payment: editPayment,
+        items: editItems,
+        disc: editDiscount,
+      },
+      me ? { id: me.id, name: me.name, role: me.role } : undefined
+    );
+    setSavingEdit(false);
+    if (res?.error) {
+      toast.error(res.error);
+    } else {
+      toast.success(`Invoice ${editingSale.id} updated successfully!`);
+      setEditModalOpen(false);
+      setEditingSale(null);
+    }
+  }
 
   const filtered = useMemo(() => {
     const q = query.toLowerCase().trim();
@@ -383,6 +524,18 @@ function SalesPage() {
               </SelectContent>
             </Select>
 
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={loadData}
+              disabled={loading}
+              className="h-9 gap-1.5 text-xs text-slate-700 border-slate-300 hover:bg-slate-50"
+              title="Refresh sales history from database"
+            >
+              <RotateCcw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-blue-600" : ""}`} />
+              Refresh
+            </Button>
+
             {(query || period !== "all" || statusFilter !== "all" || returnFilter !== "all") && (
               <Button
                 variant="ghost"
@@ -500,13 +653,24 @@ function SalesPage() {
                         >
                           <Printer className="h-4 w-4" />
                         </Button>
+                        {isShopAdmin && s.status !== "cancelled" && ret.totalReturned === 0 && (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-8 w-8 text-blue-600 hover:text-blue-700"
+                            title="Edit invoice (Shop Admin only)"
+                            onClick={() => openEditModal(s)}
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </Button>
+                        )}
                         {s.status !== "cancelled" && (
                           <Button
                             size="icon"
                             variant="ghost"
                             className="h-8 w-8 text-primary"
                             title="Process return for this bill"
-                            onClick={() => navigate({ to: "/sales-returns" })}
+                            onClick={() => navigate({ to: "/sales-returns", search: { invoice: s.id } })}
                           >
                             <RotateCcw className="h-4 w-4" />
                           </Button>
@@ -535,9 +699,30 @@ function SalesPage() {
                   </TableRow>
                 );
               })}
-              {filtered.length === 0 && (
+              {loading && (
                 <TableRow>
-                  <TableCell colSpan={9} className="text-center py-12 text-muted-foreground">
+                  <TableCell colSpan={10} className="text-center py-12 text-muted-foreground">
+                    <Loader2 className="h-6 w-6 animate-spin text-primary mx-auto mb-2" />
+                    <p className="text-sm font-medium text-slate-700">Loading invoices from database...</p>
+                  </TableCell>
+                </TableRow>
+              )}
+              {!loading && fetchError && (
+                <TableRow>
+                  <TableCell colSpan={10} className="text-center py-12 text-rose-600">
+                    <AlertCircle className="h-6 w-6 text-rose-500 mx-auto mb-2" />
+                    <p className="text-sm font-semibold">Failed to load invoices</p>
+                    <p className="text-xs text-muted-foreground mt-1 max-w-md mx-auto">{fetchError}</p>
+                    <Button variant="outline" size="sm" onClick={loadData} className="mt-3 gap-1.5 h-8">
+                      <RotateCcw className="h-3.5 w-3.5" /> Retry
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              )}
+              {!loading && !fetchError && filtered.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={10} className="text-center py-12 text-muted-foreground">
+                    <ShoppingCart className="h-8 w-8 mx-auto mb-2 text-muted-foreground opacity-30" />
                     No sales found for the selected period.
                   </TableCell>
                 </TableRow>
@@ -546,6 +731,184 @@ function SalesPage() {
           </Table>
         </div>
       </Card>
+
+      {/* Edit Sale Dialog (Shop Admin Only) */}
+      <Dialog open={editModalOpen} onOpenChange={(v) => {
+        setEditModalOpen(v);
+        if (!v) { setEditingSale(null); setEditItems([]); }
+      }}>
+        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Pencil className="h-5 w-5 text-blue-600" /> Edit Invoice {editingSale?.id}
+            </DialogTitle>
+            <DialogDescription>
+              Shop Admin only: Update customer information, payment mode, or line item quantities. Totals and stock are recalculated automatically.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <Label className="text-xs">Customer Name</Label>
+                <Input
+                  className="h-9 mt-1 text-sm"
+                  value={editCustomerName}
+                  onChange={(e) => setEditCustomerName(e.target.value)}
+                  placeholder="Customer name"
+                />
+              </div>
+              <div>
+                <Label className="text-xs">Phone Number</Label>
+                <Input
+                  className="h-9 mt-1 text-sm"
+                  value={editPhone}
+                  onChange={(e) => setEditPhone(e.target.value)}
+                  placeholder="10-digit phone"
+                />
+              </div>
+              <div>
+                <Label className="text-xs">Doctor / Prescriber</Label>
+                <Input
+                  className="h-9 mt-1 text-sm"
+                  value={editDoctor}
+                  onChange={(e) => setEditDoctor(e.target.value)}
+                  placeholder="Referred doctor"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <Label className="text-xs">Payment Mode</Label>
+                <Select value={editPayment} onValueChange={setEditPayment}>
+                  <SelectTrigger className="h-9 mt-1 text-sm">
+                    <SelectValue placeholder="Payment Mode" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="cash">Cash</SelectItem>
+                    <SelectItem value="online">Online / UPI</SelectItem>
+                    <SelectItem value="split">Split (Cash + Online)</SelectItem>
+                    <SelectItem value="credit">Credit / Loan</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label className="text-xs">Bill Discount (₹)</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  className="h-9 mt-1 text-sm text-right"
+                  value={editDiscount || ""}
+                  onChange={(e) => setEditDiscount(Math.max(0, Number(e.target.value) || 0))}
+                  placeholder="0"
+                />
+              </div>
+            </div>
+
+            <div>
+              <Label className="text-xs font-semibold mb-2 block">Medicine Items</Label>
+              <div className="border rounded-lg overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Medicine</TableHead>
+                      <TableHead>Batch</TableHead>
+                      <TableHead className="w-24 text-center">Qty (Units)</TableHead>
+                      <TableHead className="w-24 text-right">Price</TableHead>
+                      <TableHead className="w-20 text-center">GST%</TableHead>
+                      <TableHead className="w-24 text-right">Disc (₹)</TableHead>
+                      <TableHead className="w-24 text-right">Total</TableHead>
+                      <TableHead className="w-12 text-center" />
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {editItems.map((item, idx) => (
+                      <TableRow key={idx}>
+                        <TableCell className="font-medium text-xs max-w-[180px] truncate">
+                          {item.name}
+                        </TableCell>
+                        <TableCell className="text-xs font-mono">{item.batch || "—"}</TableCell>
+                        <TableCell className="text-center">
+                          <Input
+                            type="number"
+                            min={1}
+                            className="h-8 w-20 text-xs text-center mx-auto"
+                            value={item.qty || 1}
+                            onChange={(e) => updateEditItemQty(idx, parseInt(e.target.value, 10) || 1)}
+                          />
+                        </TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">
+                          ₹{Number(item.mrp || 0).toFixed(2)}
+                        </TableCell>
+                        <TableCell className="text-center text-xs">
+                          {item.gst || 0}%
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Input
+                            type="number"
+                            min={0}
+                            className="h-8 w-20 text-xs text-right ml-auto"
+                            value={item.discount || ""}
+                            onChange={(e) => updateEditItemDiscount(idx, Number(e.target.value) || 0)}
+                            placeholder="0"
+                          />
+                        </TableCell>
+                        <TableCell className="text-right font-semibold text-xs tabular-nums">
+                          ₹{Number(item.total || 0).toFixed(2)}
+                        </TableCell>
+                        <TableCell className="text-center">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-destructive"
+                            onClick={() => removeEditItem(idx)}
+                            disabled={editItems.length <= 1}
+                            title="Remove item"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+
+            {/* Totals Summary */}
+            <div className="bg-muted/50 rounded-lg p-3 space-y-1.5 text-xs">
+              <div className="flex justify-between text-muted-foreground">
+                <span>Subtotal:</span>
+                <span className="font-semibold text-foreground">₹{editTotals.sub.toFixed(2)}</span>
+              </div>
+              <div className="flex justify-between text-muted-foreground">
+                <span>GST (Included):</span>
+                <span>₹{editTotals.gst.toFixed(2)}</span>
+              </div>
+              {editDiscount > 0 && (
+                <div className="flex justify-between text-muted-foreground">
+                  <span>Bill Discount:</span>
+                  <span className="text-emerald-600 font-semibold">-₹{editDiscount.toFixed(2)}</span>
+                </div>
+              )}
+              <div className="flex justify-between text-sm font-bold pt-1 border-t text-foreground">
+                <span>Recalculated Grand Total:</span>
+                <span className="text-primary text-base">₹{editTotals.grand.toLocaleString("en-IN")}</span>
+              </div>
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setEditModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={handleSaveEdit} disabled={savingEdit}>
+              {savingEdit ? "Updating Invoice..." : "Save Invoice Changes"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

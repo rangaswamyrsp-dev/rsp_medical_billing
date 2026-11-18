@@ -27,7 +27,13 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
-import { resolveSmartStorageLocation, allocateStorageLocationsBatch } from "@/lib/storage-service";
+import {
+  StorageRule,
+  DEFAULT_STORAGE_RULES,
+  findMatchingStorageRule,
+  resolveSmartStorageLocation,
+  allocateStorageLocationsBatch,
+} from "@/lib/storage-service";
 import { useTenant } from "@/lib/tenant";
 import { getUser } from "@/lib/auth";
 import type { Medicine } from "@/data/medicines";
@@ -72,6 +78,10 @@ export interface InvoiceGroup {
 
 export interface ExtendedImportRow extends ParsedImportRow {
   invoiceGroupId: string;
+  matchedMedicineId?: string | null;
+  initialType?: string;
+  initialRack?: string;
+  initialBox?: string;
 }
 
 export function MedicineImportModal({
@@ -87,12 +97,15 @@ export function MedicineImportModal({
   const existingMedicines = useStore((s) => s.medicines);
   const existingSuppliers = useStore((s) => s.suppliers);
   const existingPurchases = useStore((s) => s.purchases);
+  const storageRules = useStore((s) => s.storageRules) || DEFAULT_STORAGE_RULES;
 
   const [activeTab, setActiveTab] = useState<"photo" | "excel">(defaultTab);
   const [images, setImages] = useState<ImageUploadItem[]>([]);
   const [readingAll, setReadingAll] = useState(false);
   const [currentScanIndex, setCurrentScanIndex] = useState<number>(0);
   const [saving, setSaving] = useState(false);
+  const [assigningBoxes, setAssigningBoxes] = useState(false);
+  const [invalidRowIds, setInvalidRowIds] = useState<Set<string>>(new Set());
   const [lastScanError, setLastScanError] = useState<string | null>(null);
 
   // Multiple Invoice Groups (each has locked/editable header)
@@ -194,6 +207,7 @@ export function MedicineImportModal({
     setInvoiceGroups([]);
     setReadingAll(false);
     setLastScanError(null);
+    setInvalidRowIds(new Set());
   };
 
   const fileToDataUrl = (file: File): Promise<string> => {
@@ -211,16 +225,9 @@ export function MedicineImportModal({
     const baseGroups = replace ? [] : [...invoiceGroups];
     const updatedGroups = [...baseGroups];
     const currentMeds = useStore.getState().medicines;
-    const existingModalMeds = replace ? [] : rows;
-    const allExistingForAllocation = [
-      ...currentMeds,
-      ...existingModalMeds.map((m) => ({ rack: m.rack, box_no: m.box_no } as any)),
-    ];
-    // Allocate 6 items per box, 19 usable boxes per rack (boxes 20 & 21 empty)
-    const allocatedLocations = allocateStorageLocationsBatch(newRows, allExistingForAllocation, 6, 19);
     const newlyAddedExtendedRows: ExtendedImportRow[] = [];
 
-    newRows.forEach((r, idx) => {
+    newRows.forEach((r) => {
       const supKey = (r.supplier || "").trim();
       const invKey = (r.invoiceNo || "").trim();
       const dtKey = (r.supplierDate || "").trim();
@@ -244,15 +251,67 @@ export function MedicineImportModal({
         updatedGroups.push(matchedGroup);
       }
 
-      // Pre-fill rack & box if missing from Excel (allocated 6 per box)
-      const allocated = allocatedLocations[idx] || { rack: "R01", box_no: "B001" };
-      const rowRack = r.rack?.trim() || allocated.rack;
-      const rowBox = r.box_no?.trim() || allocated.box_no;
+      // Requirement 1: When an imported medicine matches an existing medicine,
+      // automatically retrieve its existing Rack Number and Box Number.
+      const existingMatch = findMatchingMedicine(
+        { name: r.name, generic: r.drugName, company: r.company },
+        currentMeds
+      );
+
+      let existingRack = "";
+      let existingBox = "";
+      if (existingMatch) {
+        existingRack = existingMatch.rack?.trim() || "";
+        existingBox =
+          existingMatch.box_no && existingMatch.box_no !== "Branded" && existingMatch.box_no !== "Generic"
+            ? existingMatch.box_no.trim()
+            : "";
+
+        // If matched batch record lacked rack/box, search other batches of the same medicine
+        if (!existingRack || !existingBox) {
+          const normMatchName = normalizeMedName(existingMatch.name);
+          const otherBatch = currentMeds.find(
+            (m) =>
+              normalizeMedName(m.name) === normMatchName &&
+              (m.rack || (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic"))
+          );
+          if (otherBatch) {
+            if (!existingRack) existingRack = otherBatch.rack?.trim() || "";
+            if (
+              !existingBox &&
+              otherBatch.box_no &&
+              otherBatch.box_no !== "Branded" &&
+              otherBatch.box_no !== "Generic"
+            ) {
+              existingBox = otherBatch.box_no.trim();
+            }
+          }
+        }
+        // Check configured storage mode for this medicine's type
+        const { rule: medRule } = findMatchingStorageRule(
+          { name: r.name, type: r.type, company: r.company, generic: r.drugName },
+          storageRules
+        );
+        if (medRule?.storage_mode === "box_only") {
+          existingRack = ""; // Rack is not used or required in Box Only mode
+        } else if (medRule?.storage_mode === "rack_only") {
+          existingBox = ""; // Box is not used or required in Rack Only mode
+        }
+      }
+
+      // Requirement 2: If a medicine does not exist in the database, leave its Rack and Box fields empty.
+      // Do not automatically assign a rack or box to new medicines when opening the import screen.
+      const rowRack = r.rack?.trim() || existingRack || "";
+      const rowBox = r.box_no?.trim() || existingBox || "";
 
       newlyAddedExtendedRows.push({
         ...r,
         rack: rowRack,
         box_no: rowBox,
+        matchedMedicineId: existingMatch ? existingMatch.id : null,
+        initialType: r.type || "Tablet",
+        initialRack: existingRack,
+        initialBox: existingBox,
         invoiceGroupId: matchedGroup.id,
         supplier: matchedGroup.supplier,
         invoiceNo: matchedGroup.invoiceNo,
@@ -268,24 +327,92 @@ export function MedicineImportModal({
     }
   };
 
-  // Auto-reassign all rows currently in the modal to 6 items per box
-  const handleAutoAssignAllModalRows = () => {
+  // Requirement 2 & 3: Assign locations to new medicines using existing Rack Management rules (6 items per box)
+  // Preserves existing medicine locations unless type changed or user requests reassignment.
+  const handleAutoAssignAllModalRows = async () => {
     if (rows.length === 0) return;
-    const currentMeds = useStore.getState().medicines;
-    const allocated = allocateStorageLocationsBatch(
-      rows.map((r) => ({ ...r, rack: undefined, box_no: undefined })),
-      currentMeds,
-      6,
-      19
-    );
-    setRows((prev) =>
-      prev.map((r, i) => ({
-        ...r,
-        rack: allocated[i]?.rack || "R01",
-        box_no: allocated[i]?.box_no || "B001",
-      }))
-    );
-    toast.success(`Assigned ${rows.length} medicines into boxes (6 items per box)`);
+    setAssigningBoxes(true);
+
+    try {
+      const currentMeds = useStore.getState().medicines;
+      const rawRules = useStore.getState().storageRules;
+      const rules = rawRules && rawRules.length > 0 ? rawRules : DEFAULT_STORAGE_RULES;
+
+      // Identify rows to keep vs rows to assign
+      const rowsToKeep: ExtendedImportRow[] = [];
+      const rowsToAssign: ExtendedImportRow[] = [];
+
+      for (const r of rows) {
+        const isMatchedExisting = Boolean(
+          r.matchedMedicineId ||
+          findMatchingMedicine({ name: r.name, generic: r.drugName, company: r.company }, currentMeds)
+        );
+        const typeUnchanged = normalizeMedName(r.type || "") === normalizeMedName(r.initialType || "");
+
+        const { rule } = findMatchingStorageRule(r, rules);
+        const mode = rule ? (rule.storage_mode === "box_wise" ? "rack_box" : rule.storage_mode) : "rack_box";
+
+        let hasValidLocation = false;
+        if (mode === "rack_only") {
+          hasValidLocation = Boolean(r.rack?.trim());
+        } else if (mode === "box_only") {
+          hasValidLocation = Boolean(r.box_no?.trim() && r.box_no !== "Branded" && r.box_no !== "Generic");
+        } else {
+          hasValidLocation = Boolean(r.rack?.trim() && r.box_no?.trim() && r.box_no !== "Branded" && r.box_no !== "Generic");
+        }
+
+        // Keep row if it already has a valid location assigned (either existing in DB or supplied in Excel / manually entered)
+        if (hasValidLocation) {
+          rowsToKeep.push(r);
+        } else {
+          rowsToAssign.push(r);
+        }
+      }
+
+      if (rowsToAssign.length === 0) {
+        toast.info("All medicines already have storage locations assigned.");
+        return;
+      }
+
+      // Allocate storage locations using rule-aware batch allocator (6 items per box, respects reserved positions & storage mode)
+      const allocated = allocateStorageLocationsBatch(
+        rowsToAssign,
+        [...currentMeds, ...rowsToKeep.map((k) => ({ ...k, id: k.id || "TEMP", name: k.name } as unknown as Medicine))],
+        6,
+        19,
+        rules
+      );
+
+      const allocatedMap = new Map<string, { rack: string; box_no: string }>();
+      rowsToAssign.forEach((item, idx) => {
+        if (item.id && allocated[idx]) {
+          allocatedMap.set(item.id, allocated[idx]);
+        }
+      });
+
+      const updatedRows = rows.map((r) => {
+        const alloc = allocatedMap.get(r.id!);
+        if (alloc) {
+          return {
+            ...r,
+            rack: alloc.rack,
+            box_no: alloc.box_no,
+            initialType: r.type,
+          };
+        }
+        return r;
+      });
+
+      setRows(updatedRows);
+      setInvalidRowIds(new Set());
+      toast.success(
+        `Assigned storage locations to ${rowsToAssign.length} medicine(s) according to configured Rack Management rules!`
+      );
+    } catch (err: any) {
+      toast.error(`Reassignment failed: ${err?.message || String(err)}`);
+    } finally {
+      setAssigningBoxes(false);
+    }
   };
 
   // Update Group Header fields
@@ -468,6 +595,14 @@ export function MedicineImportModal({
 
   // ── Row Editing ────────────────────────────────────────────────────────────
   const updateRow = (id: string, patch: Partial<ExtendedImportRow>) => {
+    if (invalidRowIds.has(id) && (patch.rack !== undefined || patch.box_no !== undefined)) {
+      setInvalidRowIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+
     setRows((prev) =>
       prev.map((r) => {
         if (r.id !== id) return r;
@@ -495,6 +630,13 @@ export function MedicineImportModal({
 
   const removeRow = (id: string) => {
     setRows((prev) => prev.filter((r) => r.id !== id));
+    if (invalidRowIds.has(id)) {
+      setInvalidRowIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
   };
 
   const addBlankRowToGroup = (groupId: string) => {
@@ -523,6 +665,12 @@ export function MedicineImportModal({
       stock: calculateStock(1, 0, info.packSize),
       unit: "Tablet",
       check: "OK",
+      rack: "",
+      box_no: "",
+      matchedMedicineId: null,
+      initialType: "Tablet",
+      initialRack: "",
+      initialBox: "",
     };
     setRows((prev) => [...prev, blank]);
   };
@@ -560,10 +708,10 @@ export function MedicineImportModal({
   const totalMedicineLines = rows.length;
   const totalUnits = rows.reduce((sum, r) => sum + (Number(r.stock) || 0), 0);
   const totalPurchaseAmount = rows.reduce((sum, r) => {
-    const pSize = r.packSize || 1;
+    const pSize = Math.max(1, r.packSize || 1);
     const cost = Number(r.cost) || 0;
-    const qPacks = r.qtyPacks !== undefined ? Number(r.qtyPacks) || 0 : (pSize > 1 ? (Number(r.stock) || 0) / pSize : (Number(r.stock) || 0));
-    const extra = Number(r.extraQty) || 0;
+    const qPacks = r.qtyPacks !== undefined ? Number(r.qtyPacks) || 0 : (pSize > 1 ? Math.floor((Number(r.stock) || 0) / pSize) : (Number(r.stock) || 0));
+    const extra = r.extraQty !== undefined ? Number(r.extraQty) || 0 : (pSize > 1 ? (Number(r.stock) || 0) % pSize : 0);
     return sum + (qPacks * cost) + (extra * (cost / pSize));
   }, 0);
 
@@ -575,6 +723,57 @@ export function MedicineImportModal({
     const invalidRows = rows.filter((r) => !r.name.trim() || !r.batch.trim());
     if (invalidRows.length > 0) {
       return toast.error("Please ensure all medicines have both a Medicine Name and Batch number.");
+    }
+
+    // Requirement 4: Confirm & Add Validation
+    // - Check every medicine row against configured storage rules.
+    // - Existing medicines with valid locations should pass.
+    // - New medicines must have valid assignments according to their storage mode:
+    //   * Rack + Box: requires both rack and box.
+    //   * Box Only: requires box (rack not required).
+    //   * Rack Only: requires rack (box not required).
+    // - Prevent saving incomplete assignments and highlight invalid rows.
+    const latestMedicines = useStore.getState().medicines;
+    const rawRules = useStore.getState().storageRules;
+    const rules = rawRules && rawRules.length > 0 ? rawRules : DEFAULT_STORAGE_RULES;
+    const invalidLocations: string[] = [];
+
+    rows.forEach((r) => {
+      const isExisting = Boolean(
+        r.matchedMedicineId ||
+        findMatchingMedicine({ name: r.name, generic: r.drugName, company: r.company }, latestMedicines)
+      );
+
+      const hasRack = Boolean(r.rack && r.rack.trim());
+      const hasBox = Boolean(r.box_no && r.box_no.trim() && r.box_no !== "Branded" && r.box_no !== "Generic");
+
+      const { rule } = findMatchingStorageRule(r, rules);
+      const mode = rule ? (rule.storage_mode === "box_wise" ? "rack_box" : rule.storage_mode) : "rack_box";
+
+      let isValidLocation = false;
+      if (isExisting) {
+        isValidLocation = hasRack || hasBox;
+      } else {
+        if (mode === "rack_only") {
+          isValidLocation = hasRack;
+        } else if (mode === "box_only") {
+          isValidLocation = hasBox;
+        } else {
+          // rack_box
+          isValidLocation = hasRack && hasBox;
+        }
+      }
+
+      if (!isValidLocation) {
+        invalidLocations.push(r.id!);
+      }
+    });
+
+    if (invalidLocations.length > 0) {
+      setInvalidRowIds(new Set(invalidLocations));
+      return toast.error(
+        `Incomplete storage assignments: ${invalidLocations.length} medicine row(s) are missing required Rack/Box location according to their configured storage mode. Click 'Reassign Boxes' to auto-assign them.`
+      );
     }
 
     setSaving(true);
@@ -612,7 +811,7 @@ export function MedicineImportModal({
         }
 
         // 2. Identify new vs existing medicines in Medicine Master using normalised name matching
-        const latestMedicines = useStore.getState().medicines;
+        const currentMeds = useStore.getState().medicines;
         const newItemsToCreate: Omit<Medicine, "id">[] = [];
 
         groupRows.forEach((r) => {
@@ -620,7 +819,7 @@ export function MedicineImportModal({
           // 1. Check if the product exists using normalized name, strength, and composition
           const existingProduct = findMatchingMedicine(
             { name: r.name, generic: r.drugName, company: r.company },
-            latestMedicines,
+            currentMeds,
           );
 
           const mrp = Number(r.mrp) || 0;
@@ -651,12 +850,14 @@ export function MedicineImportModal({
                 stock: finalSupplier && finalInvoiceNo ? 0 : Number(r.stock) || 0,
                 supplier: finalSupplier || undefined,
                 supplierId: resolvedSupplierId,
+                rack: r.rack?.trim() || undefined,
+                box_no: r.box_no?.trim() || undefined,
               });
             }
           } else {
             // Existing product found!
             // Check if this exact batch already exists
-            const exactBatch = latestMedicines.find(
+            const exactBatch = currentMeds.find(
               (m: Medicine) =>
                 normalizeMedName(m.name) === normRowName &&
                 m.batch.trim().toLowerCase() === r.batch.trim().toLowerCase()
@@ -729,15 +930,17 @@ export function MedicineImportModal({
         // 3. Purchase Integration: Create purchase record in public.purchases and public.purchase_items
         if (finalSupplier && finalInvoiceNo) {
           const purchaseItems = groupRows.map((r) => {
-            const pSize = r.packSize || 1;
+            const pSize = Math.max(1, r.packSize || 1);
             const qPacks = r.qtyPacks !== undefined ? Number(r.qtyPacks) || 0 : (pSize > 1 ? Math.floor((Number(r.stock) || 0) / pSize) : (Number(r.stock) || 0));
             const extra = r.extraQty !== undefined ? Number(r.extraQty) || 0 : (pSize > 1 ? (Number(r.stock) || 0) % pSize : 0);
+            const stockTotal = Number(r.stock) || ((qPacks * pSize) + extra);
             return {
               name: r.name.trim(),
               batch: r.batch.trim(),
-              qty: Number(r.stock) || 1,
-              stockUnits: Number(r.stock) || 1,
+              qtyMode: "packs" as const,
+              qty: qPacks,
               extraQty: extra,
+              stockUnits: stockTotal,
               packSize: pSize,
               pack: r.pack,
               unit: r.unit,
@@ -798,49 +1001,51 @@ export function MedicineImportModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[95vw] sm:max-w-6xl w-full max-h-[92vh] flex flex-col p-6 gap-4 overflow-hidden">
-        {/* Top Header */}
-        <DialogHeader className="space-y-1 pb-1 border-b">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              {activeTab === "photo" ? (
-                <Camera className="h-5 w-5 text-emerald-600" />
-              ) : (
-                <FileSpreadsheet className="h-5 w-5 text-emerald-600" />
-              )}
-              <DialogTitle className="text-lg font-bold text-foreground">
-                {activeTab === "photo"
-                  ? "Add medicines from photos"
-                  : "Import medicines from Excel"}
-              </DialogTitle>
+      <DialogContent className="max-w-[96vw] sm:max-w-7xl w-full h-[94vh] max-h-[94vh] flex flex-col p-0 gap-0 overflow-hidden bg-background border shadow-2xl">
+        {/* Top Header - Fixed & Pinned */}
+        <div className="px-5 sm:px-6 py-3.5 border-b shrink-0 bg-background/95 backdrop-blur-xs">
+          <DialogHeader className="space-y-1">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                {activeTab === "photo" ? (
+                  <Camera className="h-5 w-5 text-emerald-600" />
+                ) : (
+                  <FileSpreadsheet className="h-5 w-5 text-emerald-600" />
+                )}
+                <DialogTitle className="text-lg font-bold text-foreground">
+                  {activeTab === "photo"
+                    ? "Add medicines from photos"
+                    : "Import medicines from Excel"}
+                </DialogTitle>
+              </div>
+              <div className="flex items-center gap-2 mr-6">
+                {aiBackendConfigured ? (
+                  <div
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shadow-xs"
+                    title="AI extraction runs through Supabase Edge Function with server-side AI_API_KEY secret"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                    <span>AI Extraction · Secure backend connected</span>
+                  </div>
+                ) : (
+                  <div
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 shadow-xs"
+                    title="Backend secret AI_API_KEY is not configured in Supabase Edge Function Secrets"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />
+                    <span>AI Extraction · Backend not configured</span>
+                  </div>
+                )}
+              </div>
             </div>
-            <div className="flex items-center gap-2 mr-6">
-              {aiBackendConfigured ? (
-                <div
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shadow-xs"
-                  title="AI extraction runs through Supabase Edge Function with server-side AI_API_KEY secret"
-                >
-                  <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                  <span>AI Extraction · Secure backend connected</span>
-                </div>
-              ) : (
-                <div
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 shadow-xs"
-                  title="Backend secret AI_API_KEY is not configured in Supabase Edge Function Secrets"
-                >
-                  <span className="h-2 w-2 rounded-full bg-amber-500 shrink-0" />
-                  <span>AI Extraction · Backend not configured</span>
-                </div>
-              )}
-            </div>
-          </div>
-          <DialogDescription className="text-xs text-muted-foreground">
-            Upload → extract → review locked invoice headers & medicines → confirm. Multi-invoice supported. Purchases & inventory update together.
-          </DialogDescription>
-        </DialogHeader>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Upload → extract → review locked invoice headers & medicines → confirm. Multi-invoice supported. Purchases & inventory update together.
+            </DialogDescription>
+          </DialogHeader>
+        </div>
 
-        {/* Modal Body */}
-        <div className="flex-1 overflow-y-auto space-y-4 pr-1">
+        {/* Modal Body - Independent scrolling area */}
+        <div className="flex-1 min-h-0 flex flex-col p-4 sm:px-6 gap-3 overflow-hidden">
           {/* Scan Error Banner */}
           {lastScanError && (
             <div className="p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-xl text-xs text-red-800 dark:text-red-300 flex items-start justify-between gap-3 shadow-sm">
@@ -867,134 +1072,137 @@ export function MedicineImportModal({
             </div>
           )}
 
-          {/* TAB 1: ADD FROM PHOTO */}
-          {activeTab === "photo" && (
-            <div className="space-y-4">
-              <div className="border border-emerald-300 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl p-4 transition-colors">
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <div className="h-9 w-9 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 grid place-items-center shrink-0">
-                      <Camera className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
-                        Upload invoice photos or bills
-                      </h4>
-                      <p className="text-xs text-muted-foreground mt-0.5">
-                        Multiple photos supported. Invoices with same supplier and bill number are grouped automatically into one purchase.
-                      </p>
-                    </div>
-                  </div>
+          {/* UPLOAD / IMPORT CONTROLS (Only shown when no rows are loaded yet) */}
+          {rows.length === 0 && (
+            <div className="flex-1 overflow-y-auto space-y-4 pr-1">
+              {/* TAB 1: ADD FROM PHOTO */}
+              {activeTab === "photo" && (
+                <div className="space-y-4">
+                  <div className="border border-emerald-300 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl p-4 transition-colors">
+                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="h-9 w-9 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 grid place-items-center shrink-0">
+                          <Camera className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <h4 className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                            Upload invoice photos or bills
+                          </h4>
+                          <p className="text-xs text-muted-foreground mt-0.5">
+                            Multiple photos supported. Invoices with same supplier and bill number are grouped automatically into one purchase.
+                          </p>
+                        </div>
+                      </div>
 
-                  <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
-                    <input
-                      ref={photoInputRef}
-                      type="file"
-                      multiple
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files?.length) {
-                          processImages(Array.from(e.target.files));
-                        }
-                        e.target.value = "";
-                      }}
-                    />
-                    <Button
-                      size="sm"
-                      disabled={readingAll}
-                      onClick={() => photoInputRef.current?.click()}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 font-medium px-4 py-2 h-9 rounded-lg w-full sm:w-auto"
-                    >
-                      {readingAll ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Reading photo {currentScanIndex} of {images.length}...
-                        </>
-                      ) : (
-                        <>
-                          <Camera className="h-4 w-4" />
-                          Choose photos
-                        </>
-                      )}
-                    </Button>
+                      <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+                        <input
+                          ref={photoInputRef}
+                          type="file"
+                          multiple
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            if (e.target.files?.length) {
+                              processImages(Array.from(e.target.files));
+                            }
+                            e.target.value = "";
+                          }}
+                        />
+                        <Button
+                          size="sm"
+                          disabled={readingAll}
+                          onClick={() => photoInputRef.current?.click()}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 font-medium px-4 py-2 h-9 rounded-lg w-full sm:w-auto cursor-pointer"
+                        >
+                          {readingAll ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              Reading photo {currentScanIndex} of {images.length}...
+                            </>
+                          ) : (
+                            <>
+                              <Camera className="h-4 w-4" />
+                              Choose photos
+                            </>
+                          )}
+                        </Button>
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </div>
-          )}
+              )}
 
-          {/* TAB 2: IMPORT EXCEL */}
-          {activeTab === "excel" && (
-            <div className="space-y-4">
-              <div className="border border-emerald-300 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl p-4 transition-colors">
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <div className="h-9 w-9 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 grid place-items-center shrink-0">
-                      <FileSpreadsheet className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
-                        Upload .xlsx, .xls or .csv
-                      </h4>
-                      <p className="text-xs text-muted-foreground mt-0.5">
-                        Multiple invoices in the same sheet are detected and separated automatically. HSN is optional.
-                      </p>
+              {/* TAB 2: IMPORT EXCEL */}
+              {activeTab === "excel" && (
+                <div className="space-y-4">
+                  <div className="border border-emerald-300 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl p-4 transition-colors">
+                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="h-9 w-9 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 grid place-items-center shrink-0">
+                          <FileSpreadsheet className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <h4 className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                            Upload .xlsx, .xls or .csv
+                          </h4>
+                          <p className="text-xs text-muted-foreground mt-0.5">
+                            Multiple invoices in the same sheet are detected and separated automatically. HSN is optional.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <input
+                          ref={excelFileInputRef}
+                          type="file"
+                          accept=".xlsx,.xls,.csv"
+                          className="hidden"
+                          onChange={(e) => {
+                            if (e.target.files?.[0]) handleExcelUpload(e.target.files[0]);
+                            e.target.value = "";
+                          }}
+                        />
+                        <Button
+                          size="sm"
+                          onClick={() => excelFileInputRef.current?.click()}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white font-medium px-4 py-2 h-9 rounded-lg cursor-pointer"
+                        >
+                          Choose file
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={copyTemplate}
+                          className="gap-1.5 h-9 rounded-lg border-gray-300 bg-white dark:bg-background cursor-pointer"
+                        >
+                          <Copy className="h-4 w-4 text-muted-foreground" />
+                          Copy template
+                        </Button>
+                      </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <input
-                      ref={excelFileInputRef}
-                      type="file"
-                      accept=".xlsx,.xls,.csv"
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files?.[0]) handleExcelUpload(e.target.files[0]);
-                        e.target.value = "";
-                      }}
+                  {/* Paste Rows From Excel Section */}
+                  <div className="space-y-2">
+                    <label className="text-xs font-semibold text-foreground">
+                      Or paste rows from Excel
+                    </label>
+                    <Textarea
+                      value={pastedText}
+                      onChange={(e) => setPastedText(e.target.value)}
+                      rows={4}
+                      className="font-mono text-xs leading-relaxed whitespace-pre overflow-x-auto resize-y bg-muted/30 border-gray-200 dark:border-gray-800"
+                      placeholder="Medicine Name	Supplier	Invoice No	Supplier Date	MFR	Drug Name / Composition	Type	HSN	Pack	Batch	Expiry	MRP	Purchase Price	GST	Quantity	Unit"
                     />
-                    <Button
-                      size="sm"
-                      onClick={() => excelFileInputRef.current?.click()}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-medium px-4 py-2 h-9 rounded-lg"
-                    >
-                      Choose file
-                    </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={copyTemplate}
-                      className="gap-1.5 h-9 rounded-lg border-gray-300 bg-white dark:bg-background"
+                      onClick={handleReadPasted}
+                      className="text-xs h-8 border-gray-300 cursor-pointer"
                     >
-                      <Copy className="h-4 w-4 text-muted-foreground" />
-                      Copy template
+                      Read pasted rows
                     </Button>
                   </div>
-                </div>
-              </div>
-
-              {/* Paste Rows From Excel Section (if no rows yet) */}
-              {rows.length === 0 && (
-                <div className="space-y-2">
-                  <label className="text-xs font-semibold text-foreground">
-                    Or paste rows from Excel
-                  </label>
-                  <Textarea
-                    value={pastedText}
-                    onChange={(e) => setPastedText(e.target.value)}
-                    rows={4}
-                    className="font-mono text-xs leading-relaxed whitespace-pre overflow-x-auto resize-y bg-muted/30 border-gray-200 dark:border-gray-800"
-                    placeholder="Medicine Name	Supplier	Invoice No	Supplier Date	MFR	Drug Name / Composition	Type	HSN	Pack	Batch	Expiry	MRP	Purchase Price	GST	Quantity	Unit"
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={handleReadPasted}
-                    className="text-xs h-8 border-gray-300"
-                  >
-                    Read pasted rows
-                  </Button>
                 </div>
               )}
             </div>
@@ -1002,9 +1210,34 @@ export function MedicineImportModal({
 
           {/* ── MULTI-INVOICE REVIEW & EDIT SECTIONS ─────────────────────────── */}
           {rows.length > 0 && (
-            <div className="space-y-6 pt-1">
-              {/* 13. IMPORT SUMMARY BAR */}
-              <div className="flex items-center justify-between flex-wrap gap-2 px-3.5 py-2.5 bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 rounded-xl text-xs">
+            <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+              {/* Hidden file inputs for adding more items when table is loaded */}
+              <input
+                ref={photoInputRef}
+                type="file"
+                multiple
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    processImages(Array.from(e.target.files));
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <input
+                ref={excelFileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.[0]) handleExcelUpload(e.target.files[0]);
+                  e.target.value = "";
+                }}
+              />
+
+              {/* 13. IMPORT SUMMARY BAR (Fixed above the scrolling table) */}
+              <div className="shrink-0 flex items-center justify-between flex-wrap gap-2 px-3.5 py-2.5 bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 rounded-xl text-xs">
                 <div className="flex items-center gap-3 sm:gap-5 flex-wrap">
                   <span className="font-semibold text-sky-950 dark:text-sky-100 flex items-center gap-1.5">
                     <Receipt className="h-4 w-4 text-sky-600" />
@@ -1030,11 +1263,41 @@ export function MedicineImportModal({
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
+                  {activeTab === "photo" ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={readingAll}
+                      onClick={() => photoInputRef.current?.click()}
+                      className="h-7 text-xs gap-1 border-emerald-300 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                    >
+                      {readingAll ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Reading...
+                        </>
+                      ) : (
+                        <>
+                          <Camera className="h-3 w-3" /> Add Photos
+                        </>
+                      )}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => excelFileInputRef.current?.click()}
+                      className="h-7 text-xs gap-1 border-emerald-300 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="h-3 w-3" /> Upload File
+                    </Button>
+                  )}
+
                   <Button
                     variant="outline"
                     size="sm"
                     onClick={addNewInvoiceGroup}
-                    className="h-7 text-xs gap-1 border-sky-300 text-sky-800 dark:text-sky-200 hover:bg-sky-100"
+                    className="h-7 text-xs gap-1 border-sky-300 text-sky-800 dark:text-sky-200 hover:bg-sky-100 cursor-pointer"
                   >
                     <Plus className="h-3 w-3" /> New Invoice
                   </Button>
@@ -1042,12 +1305,15 @@ export function MedicineImportModal({
                     variant="ghost"
                     size="sm"
                     onClick={clearAll}
-                    className="h-7 text-xs text-red-600 hover:text-red-700 hover:bg-red-50"
+                    className="h-7 text-xs text-red-600 hover:text-red-700 hover:bg-red-50 cursor-pointer"
                   >
                     Clear all
                   </Button>
                 </div>
               </div>
+
+              {/* SCROLLABLE INVOICE GROUPS & MEDICINE TABLES CONTAINER */}
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-thumb]:bg-gray-300 dark:[&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-transparent pb-4">
 
               {/* RENDER EACH INVOICE GROUP */}
               {invoiceGroups.map((group, groupIdx) => {
@@ -1259,38 +1525,54 @@ export function MedicineImportModal({
                       </button>
                     </div>
 
-                    {/* MEDICINE ITEMS TABLE (NO CATEGORY COLUMN - DRUG NAME / COMPOSITION INSTEAD) */}
-                    <div className="border border-gray-200 dark:border-gray-800 rounded-lg overflow-x-auto bg-card shadow-sm">
+                    {/* INDEPENDENTLY SCROLLABLE MEDICINE ITEMS TABLE */}
+                    <div className="border border-gray-200 dark:border-gray-800 rounded-lg overflow-auto max-h-[58vh] min-h-[280px] bg-card shadow-xs [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-thumb]:bg-gray-300 dark:[&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-muted/10">
                       <table className="w-full text-left border-collapse min-w-[1550px]">
-                        <thead>
-                          <tr className="border-b bg-muted/40 text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
-                            <th className="py-2.5 px-2 w-10 min-w-[40px] text-center">#</th>
-                            <th className="py-2.5 px-2 w-20 min-w-[80px] text-center">Status</th>
-                            <th className="py-2.5 px-2.5 min-w-[200px]">Medicine name</th>
-                            <th className="py-2.5 px-2.5 min-w-[95px]">MFR</th>
-                            <th className="py-2.5 px-2.5 min-w-[200px]">Drug Name / Composition</th>
-                            <th className="py-2.5 px-2.5 min-w-[105px]">Type</th>
-                            <th className="py-2.5 px-2.5 min-w-[100px]">HSN</th>
-                            <th className="py-2.5 px-2.5 min-w-[90px]">Pack</th>
-                            <th className="py-2.5 px-2.5 min-w-[115px]">Batch</th>
-                            <th className="py-2.5 px-2.5 min-w-[100px]">Expiry</th>
-                            <th className="py-2.5 px-2.5 min-w-[95px]">MRP</th>
-                            <th className="py-2.5 px-2.5 min-w-[95px]">P. Rate</th>
-                            <th className="py-2.5 px-2.5 min-w-[75px]">GST %</th>
-                            <th className="py-2.5 px-2.5 min-w-[85px]">Qty (Packs)</th>
-                            <th className="py-2.5 px-2.5 min-w-[80px]">Extra Qty</th>
-                            <th className="py-2.5 px-2.5 min-w-[90px]">Unit</th>
-                            <th className="py-2.5 px-2.5 min-w-[130px] text-right">Stock (Base Units)</th>
-                            <th className="py-2.5 px-2.5 min-w-[140px] text-center">Rack + Box No.</th>
-                            <th className="py-2.5 px-2 w-12 text-center" />
+                        <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs border-b shadow-xs">
+                          <tr className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+                            <th className="py-2.5 px-2 w-10 min-w-[40px] text-center bg-muted/95">#</th>
+                            <th className="py-2.5 px-2 w-20 min-w-[80px] text-center bg-muted/95">Status</th>
+                            <th className="py-2.5 px-2.5 min-w-[200px] bg-muted/95">Medicine name</th>
+                            <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">MFR</th>
+                            <th className="py-2.5 px-2.5 min-w-[200px] bg-muted/95">Drug Name / Composition</th>
+                            <th className="py-2.5 px-2.5 min-w-[105px] bg-muted/95">Type</th>
+                            <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">HSN</th>
+                            <th className="py-2.5 px-2.5 min-w-[90px] bg-muted/95">Pack</th>
+                            <th className="py-2.5 px-2.5 min-w-[115px] bg-muted/95">Batch</th>
+                            <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">Expiry</th>
+                            <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">MRP</th>
+                            <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">P. Rate</th>
+                            <th className="py-2.5 px-2.5 min-w-[75px] bg-muted/95">GST %</th>
+                            <th className="py-2.5 px-2.5 min-w-[85px] bg-muted/95">Qty (Packs)</th>
+                            <th className="py-2.5 px-2.5 min-w-[80px] bg-muted/95">Extra Qty</th>
+                            <th className="py-2.5 px-2.5 min-w-[90px] bg-muted/95">Unit</th>
+                            <th className="py-2.5 px-2.5 min-w-[130px] text-right bg-muted/95">Stock (Base Units)</th>
+                            <th className="py-2.5 px-2.5 min-w-[150px] text-center bg-muted/95">Storage Location</th>
+                            <th className="py-2.5 px-2 w-12 text-center bg-muted/95" />
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border text-xs">
                           {groupRows.map((row, idx) => {
+                            const isLocationInvalid = invalidRowIds.has(row.id!);
+                            const { rule: rowRule } = findMatchingStorageRule(row, storageRules);
+                            const rowMode = rowRule ? (rowRule.storage_mode === "box_wise" ? "rack_box" : rowRule.storage_mode) : "rack_box";
+                            const isRackReq = rowMode === "rack_box" || rowMode === "rack_only";
+                            const isBoxReq = rowMode === "rack_box" || rowMode === "box_only";
+
+                            const isRackMissing = isLocationInvalid && isRackReq && !row.rack?.trim();
+                            const isBoxMissing =
+                              isLocationInvalid &&
+                              isBoxReq &&
+                              (!row.box_no?.trim() ||
+                                row.box_no === "Branded" ||
+                                row.box_no === "Generic");
+
                             return (
                               <tr
                                 key={row.id || idx}
-                                className="hover:bg-muted/30 transition-colors group"
+                                className={`hover:bg-muted/30 transition-colors group ${
+                                  isLocationInvalid ? "bg-red-50/20 dark:bg-red-950/20" : ""
+                                }`}
                               >
                                 {/* 1. # Index */}
                                 <td className="py-2 px-2 text-center text-muted-foreground font-mono text-[11px]">
@@ -1375,12 +1657,26 @@ export function MedicineImportModal({
                                 <td className="py-2 px-2.5">
                                   <Input
                                     value={row.type}
+                                    list="import-med-types-list"
                                     onChange={(e) =>
                                       updateRow(row.id!, { type: e.target.value })
                                     }
                                     className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
                                     placeholder="Tablet / Syrup"
                                   />
+                                  <datalist id="import-med-types-list">
+                                    <option value="Tablet" />
+                                    <option value="Capsule" />
+                                    <option value="Syrup" />
+                                    <option value="Injection" />
+                                    <option value="Drops" />
+                                    <option value="Ointment" />
+                                    <option value="Cream" />
+                                    <option value="Liquid" />
+                                    <option value="Gel" />
+                                    <option value="Powder" />
+                                    <option value="General" />
+                                  </datalist>
                                 </td>
 
                                 {/* 7. HSN (Strictly Optional: neutral placeholder, no red outline) */}
@@ -1540,26 +1836,71 @@ export function MedicineImportModal({
 
                                 {/* 18. Rack + Box No. */}
                                 <td className="py-2 px-2.5 text-center">
-                                  <div className="flex items-center justify-center gap-1">
-                                    <Input
-                                      value={row.rack || ""}
-                                      onChange={(e) => updateRow(row.id!, { rack: e.target.value })}
-                                      className="h-8 text-xs font-mono text-center rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background w-16 px-1"
-                                      placeholder="Rack"
-                                      title="Rack / Shelf No."
-                                    />
-                                    <span className="text-muted-foreground text-xs font-bold">+</span>
-                                    <Input
-                                      value={row.box_no || ""}
-                                      onChange={(e) => updateRow(row.id!, { box_no: e.target.value })}
-                                      className="h-8 text-xs font-mono text-center rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background w-16 px-1"
-                                      placeholder="Box"
-                                      title="Box No."
-                                    />
+                                  <div className="flex flex-col items-center gap-0.5">
+                                    {rowMode === "rack_only" ? (
+                                      <div className="flex items-center justify-center gap-1">
+                                        <Input
+                                          value={row.rack || ""}
+                                          onChange={(e) => updateRow(row.id!, { rack: e.target.value })}
+                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-28 px-1 transition-colors ${
+                                            isRackMissing
+                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
+                                              : "border-gray-200 dark:border-gray-800"
+                                          }`}
+                                          placeholder="Shelf / Rack"
+                                          title="Rack Only mode (e.g. R-SYR01)"
+                                        />
+                                      </div>
+                                    ) : rowMode === "box_only" ? (
+                                      <div className="flex items-center justify-center gap-1">
+                                        <Input
+                                          value={row.box_no || ""}
+                                          onChange={(e) => updateRow(row.id!, { box_no: e.target.value })}
+                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-28 px-1 transition-colors ${
+                                            isBoxMissing
+                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
+                                              : "border-gray-200 dark:border-gray-800"
+                                          }`}
+                                          placeholder="e.g. B-001"
+                                          title="Box Only mode (e.g. B-001 or Box-21)"
+                                        />
+                                      </div>
+                                    ) : (
+                                      <div className="flex items-center justify-center gap-1">
+                                        <Input
+                                          value={row.rack || ""}
+                                          onChange={(e) => updateRow(row.id!, { rack: e.target.value })}
+                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-16 px-1 transition-colors ${
+                                            isRackMissing
+                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
+                                              : "border-gray-200 dark:border-gray-800"
+                                          }`}
+                                          placeholder="Rack"
+                                          title="Rack / Shelf No."
+                                        />
+                                        <span className="text-muted-foreground text-xs font-bold">+</span>
+                                        <Input
+                                          value={row.box_no || ""}
+                                          onChange={(e) => updateRow(row.id!, { box_no: e.target.value })}
+                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-16 px-1 transition-colors ${
+                                            isBoxMissing
+                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
+                                              : "border-gray-200 dark:border-gray-800"
+                                          }`}
+                                          placeholder="Box"
+                                          title="Box No."
+                                        />
+                                      </div>
+                                    )}
+                                    {isLocationInvalid && (
+                                      <span className="text-[10px] text-red-600 dark:text-red-400 font-semibold leading-tight">
+                                        {rowMode === "rack_only" ? "Rack required" : rowMode === "box_only" ? "Box required" : "Location required"}
+                                      </span>
+                                    )}
                                   </div>
                                 </td>
 
-                                {/* 16. Delete Action */}
+                                {/* 19. Delete Action */}
                                 <td className="py-2 px-2 text-center">
                                   <button
                                     type="button"
@@ -1579,55 +1920,101 @@ export function MedicineImportModal({
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
         </div>
 
-        {/* Dialog Footer */}
-        <div className="flex items-center justify-between gap-3 pt-3 border-t">
-          <div className="text-xs text-muted-foreground">
-            {rows.length > 0 && (
-              <span>
-                {invoiceGroups.length} invoice(s) · {totalMedicineLines} medicine line(s) · {totalUnits} total units
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-3">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={handleAutoAssignAllModalRows}
-              disabled={rows.length === 0 || saving}
-              className="h-9 px-3 text-xs font-medium rounded-lg border-blue-200 dark:border-blue-900 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 gap-1.5"
-              title="Auto-assign 6 medicines per box across racks"
-            >
-              <Boxes className="h-3.5 w-3.5" />
-              Reassign Boxes (6/box)
-            </Button>
-
-            <Button
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              disabled={saving}
-              className="h-9 px-4 text-xs font-medium rounded-lg border-gray-300"
-            >
-              Cancel
-            </Button>
-
-            <Button
-              disabled={rows.length === 0 || saving}
-              onClick={confirmAndAdd}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white font-medium h-9 px-4 text-xs rounded-lg gap-1.5"
-            >
-              {saving ? (
+        {/* Permanently Fixed Bottom Action Bar */}
+        <div className="shrink-0 border-t border-border bg-background/95 backdrop-blur-xs px-4 sm:px-6 py-3 z-30 shadow-md">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+            {/* Left: Summary Metrics */}
+            <div className="flex items-center gap-2.5 sm:gap-4 text-xs flex-wrap justify-center sm:justify-start">
+              <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                <Receipt className="h-4 w-4 text-sky-600 shrink-0" />
+                <span>Total invoices:</span>
+                <span className="font-bold text-sky-700 dark:text-sky-300 bg-sky-100 dark:bg-sky-950/60 px-2 py-0.5 rounded-full text-xs">
+                  {invoiceGroups.length}
+                </span>
+              </div>
+              <span className="text-gray-300 dark:text-gray-700 hidden sm:inline">|</span>
+              <div className="flex items-center gap-1 text-muted-foreground">
+                <span>Total medicine lines:</span>
+                <b className="text-foreground font-semibold">{totalMedicineLines}</b>
+              </div>
+              <span className="text-gray-300 dark:text-gray-700 hidden sm:inline">|</span>
+              <div className="flex items-center gap-1 text-muted-foreground">
+                <span>Total units:</span>
+                <b className="text-foreground font-semibold">{totalUnits}</b>
+              </div>
+              {totalPurchaseAmount > 0 && (
                 <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Saving...
+                  <span className="text-gray-300 dark:text-gray-700 hidden md:inline">|</span>
+                  <div className="hidden md:flex items-center gap-1 text-muted-foreground">
+                    <span>Total:</span>
+                    <b className="text-emerald-700 dark:text-emerald-400 font-bold">
+                      ₹{totalPurchaseAmount.toLocaleString("en-IN", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </b>
+                  </div>
                 </>
-              ) : (
-                <>Confirm & add {rows.length > 0 ? `(${rows.length})` : ""}</>
               )}
-            </Button>
+            </div>
+
+            {/* Right: Actions */}
+            <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end flex-wrap">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleAutoAssignAllModalRows}
+                disabled={rows.length === 0 || assigningBoxes || saving}
+                className="h-9 px-3.5 text-xs font-semibold rounded-lg border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 gap-1.5 cursor-pointer shadow-xs transition-all"
+                title="Auto-assign locations for new medicines according to Rack Management rules (6 items per box)"
+              >
+                {assigningBoxes ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
+                    <span>Assigning...</span>
+                  </>
+                ) : (
+                  <>
+                    <Boxes className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Reassign Boxes (6/box)</span>
+                  </>
+                )}
+              </Button>
+
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+                disabled={saving}
+                className="h-9 px-4 text-xs font-medium rounded-lg border-gray-300 dark:border-gray-700 cursor-pointer"
+              >
+                Cancel
+              </Button>
+
+              <Button
+                type="button"
+                disabled={rows.length === 0 || saving}
+                onClick={confirmAndAdd}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold h-9 px-4 text-xs rounded-lg gap-1.5 cursor-pointer shadow-xs"
+              >
+                {saving ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Saving...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Confirm & Add</span>
+                    {rows.length > 0 && <span className="opacity-90">({rows.length})</span>}
+                  </>
+                )}
+              </Button>
+            </div>
           </div>
         </div>
       </DialogContent>

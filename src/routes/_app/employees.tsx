@@ -15,13 +15,19 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription,
 } from "@/components/ui/dialog";
 import {
-  Copy, Eye, EyeOff, Plus, Trash2, UserCog, Shield, IndianRupee, Receipt,
+  Copy, Plus, Trash2, UserCog, Shield, IndianRupee, Receipt,
   CalendarCheck, Calendar, Printer, CheckCircle2, Clock, XCircle, Users, Wallet,
-  ChevronDown,
+  ChevronDown, Loader2,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
 import type { AttendanceRecord, SalaryPayment, Employee } from "@/lib/store";
 import { generatePassword, getUser } from "@/lib/auth";
+import {
+  sb_provisionEmployee,
+  sb_resetEmployeePassword,
+  sb_toggleEmployeeActive,
+  sb_updateEmployeeRole,
+} from "@/lib/employee-auth-supabase";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/_app/employees")({
@@ -983,9 +989,10 @@ function EmployeesPage() {
 
   // ── Directory state ──────────────────────────────────────────
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ name: "", role: "Cashier", phone: "", salary: 0, password: "" });
-  const [reveal, setReveal] = useState<Record<string, boolean>>({});
-  const [created, setCreated] = useState<{ id: string; phone: string; password: string; name: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [resettingId, setResettingId] = useState<string | null>(null);
+  const [form, setForm] = useState({ name: "", email: "", role: "Cashier", phone: "", salary: 0, password: "" });
+  const [created, setCreated] = useState<{ id: string; email?: string; phone: string; password: string; name: string } | null>(null);
 
   // ── Attendance state ─────────────────────────────────────────
   const [attEmpId, setAttEmpId] = useState(employees[0]?.id ?? "");
@@ -1017,18 +1024,75 @@ function EmployeesPage() {
   }, [sales]);
 
   // ── Directory actions ─────────────────────────────────────────
-  const save = () => {
+  const save = async () => {
+    if (saving) return;
     if (!form.name.trim()) return toast.error("Name required");
+    if (!form.email.trim()) return toast.error("Email address required");
+    const cleanEmail = form.email.trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(cleanEmail)) return toast.error("Valid email address required");
+
     if (!form.phone.trim()) return toast.error("Phone (user ID) required");
-    if (employees.some((e) => e.phone === form.phone.trim())) return toast.error("Phone already used");
-    const password = form.password || generatePassword();
-    const rec = actions.addEmployee(
-      { name: form.name, role: form.role, phone: form.phone.trim(), salary: Number(form.salary) || 0, password, active: true },
-      me ? { id: me.id, name: me.name } : undefined,
-    );
-    setCreated({ id: rec.id, phone: rec.phone, password, name: rec.name });
-    setForm({ name: "", role: "Cashier", phone: "", salary: 0, password: "" });
-    setOpen(false);
+    const cleanPhone = form.phone.trim().replace(/\D/g, "").slice(-10);
+    if (cleanPhone.length !== 10) return toast.error("Valid 10-digit phone required");
+    if (employees.some((e) => e.phone === cleanPhone)) return toast.error("Phone already used");
+    if (employees.some((e) => e.email && e.email.toLowerCase() === cleanEmail)) {
+      return toast.error("Email already used by another employee");
+    }
+
+    let finalPassword = form.password;
+    let backendEmployeeId: string | undefined;
+
+    setSaving(true);
+    try {
+      // Provision into Supabase Auth when shop is online & tenant authenticated
+      if (me?.tenantId) {
+        const provRes = await sb_provisionEmployee({
+          tenantId: me.tenantId,
+          name: form.name.trim(),
+          email: cleanEmail,
+          phone: cleanPhone,
+          role: form.role as any,
+          salary: Number(form.salary) || 0,
+        });
+
+        if (provRes.success && provRes.credentials) {
+          finalPassword = provRes.credentials.temp_password;
+          backendEmployeeId = provRes.credentials.employee_id;
+          toast.success("Employee provisioned in Supabase Auth");
+        } else {
+          // Strictly fail-closed: do NOT save locally when server provisioning fails
+          toast.error(provRes.error || "Failed to provision employee in Supabase Auth.");
+          return;
+        }
+      } else {
+        // Fallback for unmigrated local-only store without tenant ID
+        if (!finalPassword) {
+          finalPassword = generatePassword();
+        }
+      }
+
+      const rec = actions.addEmployee(
+        {
+          id: backendEmployeeId,
+          name: form.name.trim(),
+          email: cleanEmail,
+          role: form.role,
+          phone: cleanPhone,
+          salary: Number(form.salary) || 0,
+          active: true,
+        },
+        me ? { id: me.id, name: me.name } : undefined,
+      );
+      setCreated({ id: rec.id, email: cleanEmail, phone: rec.phone, password: finalPassword, name: rec.name });
+      setForm({ name: "", email: "", role: "Cashier", phone: "", salary: 0, password: "" });
+      setOpen(false);
+    } catch (provErr: any) {
+      toast.error(`Provisioning error: ${provErr?.message || "Server unreachable. Employee not created."}`);
+      return;
+    } finally {
+      setSaving(false);
+    }
   };
 
   const [employeeToDelete, setEmployeeToDelete] = useState<Employee | null>(null);
@@ -1038,24 +1102,71 @@ function EmployeesPage() {
     setEmployeeToDelete(emp);
   };
 
-  const confirmDeleteEmployee = () => {
+  const confirmDeleteEmployee = async () => {
     if (!employeeToDelete) return;
-    const name = employeeToDelete.name;
-    actions.deleteEmployee(employeeToDelete.id, me ? { id: me.id, name: me.name } : undefined);
+    const { id, name } = employeeToDelete;
+    if (me?.tenantId) {
+      try {
+        const res = await sb_toggleEmployeeActive({
+          tenantId: me.tenantId,
+          employeeId: id,
+          active: false,
+        });
+        if (!res.success) {
+          toast.error(res.error || `Failed to deactivate employee "${name}" in Supabase.`);
+          return;
+        }
+      } catch (err: any) {
+        toast.error(`Failed to deactivate employee online: ${err?.message || "Network error"}`);
+        return;
+      }
+    }
+    actions.deleteEmployee(id, me ? { id: me.id, name: me.name } : undefined);
     toast.success(`Employee "${name}" removed`);
     setEmployeeToDelete(null);
   };
 
-  const resetPw = (id: string) => {
-    const pw = generatePassword();
-    actions.updateEmployee(id, { password: pw });
+  const resetPw = async (id: string) => {
     const emp = employees.find((e) => e.id === id);
-    if (emp) setCreated({ id: emp.id, phone: emp.phone, password: pw, name: emp.name });
+    if (!emp) return;
+
+    if (!me?.tenantId) {
+      toast.error("Authenticated shop session required to reset employee password.");
+      return;
+    }
+
+    setResettingId(id);
+    try {
+      const resetRes = await sb_resetEmployeePassword({
+        tenantId: me.tenantId,
+        employeeId: id,
+        phone: emp.phone,
+      });
+      if (resetRes.success && resetRes.credentials?.temp_password) {
+        const pw = resetRes.credentials.temp_password;
+        toast.success("Temporary password generated via Supabase Auth");
+        // Secure: Never store temporary passwords in database tables or browser local storage
+        setCreated({
+          id: emp.id,
+          email: emp.email,
+          phone: emp.phone,
+          password: pw,
+          name: emp.name,
+        });
+      } else {
+        toast.error(resetRes.error || "Failed to reset employee password in Supabase Auth.");
+      }
+    } catch (err: any) {
+      toast.error(`Online reset unavailable: ${err?.message || "Network error"}`);
+    } finally {
+      setResettingId(null);
+    }
   };
 
   const copyCreds = () => {
     if (!created) return;
-    navigator.clipboard.writeText(`Login: ${created.phone}\nPassword: ${created.password}`);
+    const emailLine = created.email ? `Email: ${created.email}\n` : "";
+    navigator.clipboard.writeText(`Name: ${created.name}\n${emailLine}Login (phone): ${created.phone}\nTemporary Password: ${created.password}`);
     toast.success("Credentials copied");
   };
 
@@ -1160,7 +1271,7 @@ function EmployeesPage() {
         <>
           {!isAdmin && (
             <Card className="p-3 bg-muted/50 text-sm text-muted-foreground border-dashed">
-              Only Admin can add or remove employees or view passwords.
+              Only Admin can add or remove employees or reset passwords.
             </Card>
           )}
 
@@ -1174,11 +1285,10 @@ function EmployeesPage() {
                     <TableHead>Name</TableHead>
                     <TableHead>Role</TableHead>
                     <TableHead>Phone (Login)</TableHead>
-                    <TableHead>Password</TableHead>
                     <TableHead className="text-right">Salary</TableHead>
                     <TableHead className="text-right">Bills</TableHead>
                     <TableHead className="text-right">Revenue</TableHead>
-                    <TableHead />
+                    <TableHead className="text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1189,27 +1299,12 @@ function EmployeesPage() {
                       <TableRow key={e.id}>
                         <TableCell className="font-mono text-xs">{e.id}</TableCell>
                         <TableCell className="font-medium">
-                          {e.name}
-                          {isSeed && <Badge variant="secondary" className="ml-2 gap-1"><Shield className="h-3 w-3" /> Admin</Badge>}
+                          <div>{e.name}</div>
+                          {e.email && <div className="text-xs text-muted-foreground font-normal">{e.email}</div>}
+                          {isSeed && <Badge variant="secondary" className="mt-1 gap-1"><Shield className="h-3 w-3" /> Admin</Badge>}
                         </TableCell>
                         <TableCell><Badge variant="outline">{e.role}</Badge></TableCell>
                         <TableCell className="font-mono text-sm">{e.phone}</TableCell>
-                        <TableCell>
-                          {isAdmin ? (
-                            <div className="flex items-center gap-1">
-                              <span className="font-mono text-sm">{reveal[e.id] ? (e.password || "—") : "••••••••"}</span>
-                              <Button size="icon" variant="ghost" className="h-7 w-7"
-                                onClick={() => setReveal((r) => ({ ...r, [e.id]: !r[e.id] }))}>
-                                {reveal[e.id] ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                              </Button>
-                              {!isSeed && (
-                                <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => resetPw(e.id)}>Reset</Button>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-muted-foreground text-xs">hidden</span>
-                          )}
-                        </TableCell>
                         <TableCell className="text-right tabular-nums">₹{e.salary.toLocaleString("en-IN")}</TableCell>
                         <TableCell className="text-right tabular-nums">
                           {stats.bills}
@@ -1218,9 +1313,27 @@ function EmployeesPage() {
                         <TableCell className="text-right tabular-nums text-primary font-semibold">₹{stats.revenue.toLocaleString("en-IN")}</TableCell>
                         <TableCell className="text-right">
                           {isAdmin && !isSeed && (
-                            <Button size="icon" variant="ghost" className="h-8 w-8 text-destructive" onClick={() => handleDeleteEmployee(e)}>
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-8 text-xs font-medium"
+                                onClick={() => resetPw(e.id)}
+                                disabled={resettingId === e.id}
+                              >
+                                {resettingId === e.id ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                                    Resetting...
+                                  </>
+                                ) : (
+                                  "Reset Password"
+                                )}
+                              </Button>
+                              <Button size="icon" variant="ghost" className="h-8 w-8 text-destructive" onClick={() => handleDeleteEmployee(e)}>
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
                           )}
                         </TableCell>
                       </TableRow>
@@ -1248,6 +1361,7 @@ function EmployeesPage() {
                       <div className="mt-1 flex flex-wrap items-center gap-2">
                         <Badge variant="outline" className="text-xs">{e.role}</Badge>
                         <span className="text-xs text-muted-foreground font-mono">{e.phone}</span>
+                        {e.email && <span className="text-xs text-muted-foreground truncate max-w-[180px]">{e.email}</span>}
                       </div>
                       <div className="mt-2 flex gap-4 text-sm">
                         <div><span className="text-muted-foreground text-xs">Salary</span><div className="font-semibold">₹{e.salary.toLocaleString("en-IN")}</div></div>
@@ -1261,6 +1375,26 @@ function EmployeesPage() {
                       </Button>
                     )}
                   </div>
+                  {isAdmin && !isSeed && (
+                    <div className="mt-3 pt-2 border-t flex items-center justify-end">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8 text-xs font-medium w-full sm:w-auto"
+                        onClick={() => resetPw(e.id)}
+                        disabled={resettingId === e.id}
+                      >
+                        {resettingId === e.id ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                            Resetting...
+                          </>
+                        ) : (
+                          "Reset Password"
+                        )}
+                      </Button>
+                    </div>
+                  )}
                 </Card>
               );
             })}
@@ -1711,7 +1845,16 @@ function EmployeesPage() {
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5 col-span-2">
               <Label className="text-xs">Full name *</Label>
-              <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+              <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Ramesh Kumar" />
+            </div>
+            <div className="space-y-1.5 col-span-2">
+              <Label className="text-xs">Email address (Gmail / Personal) *</Label>
+              <Input
+                type="email"
+                value={form.email}
+                onChange={(e) => setForm({ ...form, email: e.target.value })}
+                placeholder="e.g. ramesh@gmail.com"
+              />
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">Role</Label>
@@ -1738,24 +1881,31 @@ function EmployeesPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button onClick={save}>Create login</Button>
+            <Button variant="outline" onClick={() => setOpen(false)} disabled={saving}>Cancel</Button>
+            <Button onClick={save} disabled={saving}>
+              {saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}
+              {saving ? "Provisioning..." : "Create login"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* ── Credentials created dialog ── */}
+      {/* ── Temporary Credentials Dialog (One-Time Display) ── */}
       <Dialog open={!!created} onOpenChange={(v) => !v && setCreated(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Login credentials</DialogTitle>
-            <DialogDescription>Share this with {created?.name}. You can view them again on this page (Admin only).</DialogDescription>
+            <DialogTitle>Temporary Login Credentials</DialogTitle>
+            <DialogDescription>
+              Share this one-time temporary password securely with {created?.name}.
+              This temporary password will only be displayed once and cannot be viewed again. The employee must change it upon first login.
+            </DialogDescription>
           </DialogHeader>
           {created && (
             <div className="space-y-2 rounded-md border bg-muted/40 p-4 font-mono text-sm">
               <div>Employee ID: <b>{created.id}</b></div>
+              {created.email && <div>Email: <b>{created.email}</b></div>}
               <div>Login (phone): <b>{created.phone}</b></div>
-              <div>Password: <b>{created.password}</b></div>
+              <div>Temporary Password: <b className="text-primary">{created.password}</b></div>
             </div>
           )}
           <DialogFooter>

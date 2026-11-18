@@ -114,7 +114,7 @@ export function receiptHTML(sale: Sale, p: PrinterSettings): string {
 <body onload="setTimeout(()=>window.print(),200); window.onafterprint=()=>window.close();">
   <div class="center" style="margin-bottom: 6px;">
     <div style="display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 3px;">
-      <img src="/rsp-medibill-logo.jpg" alt="RSP MediBill" style="height: 38px; width: auto; object-fit: contain; border-radius: 4px;" />
+      <img src="/rspmedibill-logo.jpeg" alt="RSP MediBill" style="height: 38px; width: auto; object-fit: contain; border-radius: 4px;" />
     </div>
     <div style="font-size: 11px; font-weight: 800; color: #0284c7; letter-spacing: 0.5px; margin-bottom: 2px;">RSP MEDIBILL</div>
     <div class="store">${escape(p.storeName || "ANAM MEDICAL STORE")}</div>

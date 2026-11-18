@@ -15,13 +15,14 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import {
-  Search, RefreshCcw, RotateCcw, ChevronDown, ChevronUp, Trash2, AlertCircle,
-  Truck, ArrowDownLeft, CheckCircle2,
+  Search, RefreshCcw, RotateCcw, ChevronDown, ChevronUp, AlertCircle,
+  Truck, ArrowDownLeft, CheckCircle2, ShieldAlert, FileText, Calendar,
+  Clock, PackageCheck, AlertTriangle, Layers,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
 import type { Purchase, PurchaseReturn } from "@/lib/store";
 import { cn } from "@/lib/utils";
-import { getUser, CAN } from "@/lib/auth";
+import { getUser } from "@/lib/auth";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/_app/purchase-returns")({
@@ -34,10 +35,11 @@ export const Route = createFileRoute("/_app/purchase-returns")({
 type ReturnItemState = {
   medicineId: string;
   medicineName: string;
+  manufacturer: string;
   batch: string;
   expiry: string;
-  originalQty: number; // qty from purchase
-  alreadyReturnedQty: number; // qty already returned previously
+  originalQty: number; // purchased qty
+  alreadyReturnedQty: number; // already returned previously
   returnableQty: number; // originalQty - alreadyReturnedQty
   currentStock: number; // stock currently on hand
   returnQty: number;
@@ -47,82 +49,183 @@ type ReturnItemState = {
 };
 
 const COMMON_REASONS = [
-  "Near Expiry / Expired",
-  "Damaged Goods",
-  "Batch Recall / Defect",
-  "Wrong Medicine Supplied",
-  "Excess Stock / Overstocked",
-  "Price Discrepancy",
+  "Near Expiry / Expired Stock",
+  "Damaged Goods on Delivery",
+  "Batch Recall / Manufacturer Defect",
+  "Wrong Medicine / Strength Supplied",
+  "Excess Stock / Overstocked Quantity",
+  "Price Discrepancy / Rate Error",
+  "Short Expiry Delivered",
 ];
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
 function PurchaseReturnsPage() {
-  const purchases = useStore((s) => s.purchases);
-  const purchaseReturns = useStore((s) => s.purchaseReturns);
-  const medicines = useStore((s) => s.medicines);
-  const suppliers = useStore((s) => s.suppliers);
-  const [me, setMe] = useState<ReturnType<typeof getUser>>(null);
+  const purchases = useStore((s) => s.purchases || []);
+  const purchaseReturns = useStore((s) => s.purchaseReturns || []);
+  const medicines = useStore((s) => s.medicines || []);
+  const suppliers = useStore((s) => s.suppliers || []);
+  const [currentUser, setCurrentUser] = useState<ReturnType<typeof getUser>>(null);
 
-  // Search & Filter State for Return History
+  // Tab View: Eligible Invoices vs Return History
+  const [activeTab, setActiveTab] = useState<"eligible_invoices" | "return_history">("eligible_invoices");
+
+  // Filters for Eligible Invoices Tab
+  const [invoiceSearch, setInvoiceSearch] = useState("");
+  const [supplierFilter, setSupplierFilter] = useState("all");
+  const [dateFilter, setDateFilter] = useState("");
+  const [expiryFilter, setExpiryFilter] = useState<"all" | "expired" | "near_expiry">("all");
+  const [returnStatusFilter, setReturnStatusFilter] = useState<"all" | "eligible" | "partial" | "full">("all");
+
+  // Filters for Return History Tab
   const [historySearch, setHistorySearch] = useState("");
   const [historySupplierFilter, setHistorySupplierFilter] = useState("all");
   const [historyDateFilter, setHistoryDateFilter] = useState("");
   const [expandedReturn, setExpandedReturn] = useState<string | null>(null);
 
-  // Create Return Dialog state
-  const [createOpen, setCreateOpen] = useState(false);
-  const [selectedSupplierId, setSelectedSupplierId] = useState("");
-  const [invoiceSearchQuery, setInvoiceSearchQuery] = useState("");
+  // Modal: Multiple Medicine Selection
+  const [returnDialogOpen, setReturnDialogOpen] = useState(false);
   const [selectedPurchase, setSelectedPurchase] = useState<Purchase | null>(null);
   const [returnItems, setReturnItems] = useState<ReturnItemState[]>([]);
   const [reason, setReason] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
-    setMe(getUser());
+    setCurrentUser(getUser());
     actions.syncPurchases();
     actions.syncPurchaseReturns();
     actions.syncMedicines();
     actions.syncSuppliers();
   }, []);
 
-  const canCreate = me ? (CAN[me.role]?.purchase ?? true) : true;
+  const rawRole = ((currentUser?.role as string) || "").trim();
+  const userRole = rawRole.toUpperCase();
+  const isShopAdmin =
+    userRole === "ADMIN" ||
+    userRole === "OWNER" ||
+    userRole === "SHOP_ADMIN" ||
+    rawRole === "Shop Admin" ||
+    rawRole === "Admin";
 
-  // Selected supplier object
-  const activeSupplier = useMemo(() => {
-    if (!selectedSupplierId) return null;
-    return (
-      suppliers.find((s) => s.id === selectedSupplierId || s.name === selectedSupplierId) || null
-    );
-  }, [suppliers, selectedSupplierId]);
-
-  // Invoices filtered STRICTLY by selected supplier
-  const supplierInvoices = useMemo(() => {
-    if (!selectedSupplierId) return [];
-    const supName = activeSupplier ? activeSupplier.name.toLowerCase().trim() : selectedSupplierId.toLowerCase().trim();
-
-    return purchases.filter((p) => {
-      const matchSup =
-        (p.supplierId && p.supplierId === selectedSupplierId) ||
-        (p.supplier && p.supplier.toLowerCase().trim() === supName);
-      if (!matchSup) return false;
-
-      // Also filter by invoice search query if provided
-      const q = invoiceSearchQuery.toLowerCase().trim();
-      if (!q) return true;
-      return (
-        (p.invoiceNo && p.invoiceNo.toLowerCase().includes(q)) ||
-        (p.id && p.id.toLowerCase().includes(q))
-      );
+  // Supplier lookup map
+  const supplierPhoneMap = useMemo(() => {
+    const map = new Map<string, string>();
+    suppliers.forEach((s) => {
+      if (s.id && s.phone) map.set(s.id, s.phone);
+      if (s.name && s.phone) map.set(s.name.toLowerCase().trim(), s.phone);
     });
-  }, [purchases, selectedSupplierId, activeSupplier, invoiceSearchQuery]);
+    return map;
+  }, [suppliers]);
 
-  // Select an invoice from the supplier's list
-  function handleSelectPurchase(p: Purchase) {
+  // Enriched purchase invoices with return statistics
+  const enrichedPurchases = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const nearExpiryDate = new Date();
+    nearExpiryDate.setDate(nearExpiryDate.getDate() + 90);
+    const nearExpiryStr = nearExpiryDate.toISOString().slice(0, 10);
+
+    return purchases.map((p) => {
+      const invId = p.invoiceNo || p.id;
+      const phone =
+        (p.supplierId && supplierPhoneMap.get(p.supplierId)) ||
+        (p.supplier && supplierPhoneMap.get(p.supplier.toLowerCase().trim())) ||
+        "";
+
+      let totalPurchasedUnits = 0;
+      let totalReturnedUnits = 0;
+      let hasExpired = false;
+      let hasNearExpiry = false;
+
+      (p.items || []).forEach((it) => {
+        const qty = Number(it.qty) || 0;
+        totalPurchasedUnits += qty;
+
+        if (it.expiry) {
+          if (it.expiry <= today) hasExpired = true;
+          else if (it.expiry <= nearExpiryStr) hasNearExpiry = true;
+        }
+
+        // Calculate already returned for this item across purchase returns
+        const alreadyReturned = purchaseReturns
+          .filter((pr) => pr.originalPurchaseId === invId || pr.originalPurchaseId === p.id)
+          .flatMap((pr) => pr.items || [])
+          .filter((retIt) => {
+            const matchName = retIt.medicineName.toLowerCase() === it.name.toLowerCase();
+            const matchBatch = !it.batch || retIt.batch === it.batch;
+            return matchName && matchBatch;
+          })
+          .reduce((sum, retIt) => sum + (Number(retIt.returnedQty) || 0), 0);
+
+        totalReturnedUnits += alreadyReturned;
+      });
+
+      let returnStatus: "eligible" | "partial" | "full" = "eligible";
+      if (totalPurchasedUnits > 0 && totalReturnedUnits >= totalPurchasedUnits) {
+        returnStatus = "full";
+      } else if (totalReturnedUnits > 0) {
+        returnStatus = "partial";
+      }
+
+      return {
+        ...p,
+        phone,
+        totalPurchasedUnits,
+        totalReturnedUnits,
+        remainingReturnableUnits: Math.max(0, totalPurchasedUnits - totalReturnedUnits),
+        returnStatus,
+        hasExpired,
+        hasNearExpiry,
+      };
+    });
+  }, [purchases, purchaseReturns, supplierPhoneMap]);
+
+  // Filtered Eligible Purchase Invoices
+  const filteredPurchases = useMemo(() => {
+    return enrichedPurchases.filter((p) => {
+      // Return status filter
+      if (returnStatusFilter !== "all" && p.returnStatus !== returnStatusFilter) return false;
+
+      // Supplier filter
+      if (supplierFilter !== "all") {
+        const matchSup =
+          p.supplierId === supplierFilter ||
+          (p.supplier && p.supplier.toLowerCase().trim() === supplierFilter.toLowerCase().trim());
+        if (!matchSup) return false;
+      }
+
+      // Date filter
+      if (dateFilter && p.date && !p.date.startsWith(dateFilter)) {
+        return false;
+      }
+
+      // Expiry filter
+      if (expiryFilter === "expired" && !p.hasExpired) return false;
+      if (expiryFilter === "near_expiry" && !p.hasNearExpiry && !p.hasExpired) return false;
+
+      // Free Search: Supplier Name, Supplier Phone, Invoice Number
+      if (invoiceSearch.trim()) {
+        const q = invoiceSearch.toLowerCase().trim();
+        const matchInv = (p.invoiceNo && p.invoiceNo.toLowerCase().includes(q)) || p.id.toLowerCase().includes(q);
+        const matchSupName = p.supplier && p.supplier.toLowerCase().includes(q);
+        const matchPhone = p.phone && p.phone.includes(q);
+        const matchMed = (p.items || []).some((it) => it.name.toLowerCase().includes(q) || it.batch?.toLowerCase().includes(q));
+        if (!matchInv && !matchSupName && !matchPhone && !matchMed) return false;
+      }
+
+      return true;
+    });
+  }, [enrichedPurchases, returnStatusFilter, supplierFilter, dateFilter, expiryFilter, invoiceSearch]);
+
+  // Open Return Modal with specific invoice
+  function handleInitiateReturn(p: Purchase) {
+    if (!isShopAdmin) {
+      toast.error("Access Denied: Only authorized Shop Admin accounts can initiate or approve purchase returns.");
+      return;
+    }
+
     setSelectedPurchase(p);
 
-    // Calculate lines with already returned qty tracked from existing purchaseReturns
+    // Prepare return items with remaining returnable quantity and latest stock count
     const lines: ReturnItemState[] = (p.items || []).map((it) => {
       const med =
         medicines.find(
@@ -132,34 +235,33 @@ function PurchaseReturnsPage() {
         ) || medicines.find((m) => m.name.toLowerCase() === it.name.toLowerCase());
 
       const origQty = Number(it.qty) || 0;
+      const invRef = p.invoiceNo || p.id;
 
-      // Sum units of this medicine already returned from this invoice
+      // Total already returned for this specific item
       const alreadyReturned = purchaseReturns
-        .filter(
-          (pr) =>
-            pr.originalPurchaseId === p.invoiceNo ||
-            pr.originalPurchaseId === p.id
-        )
+        .filter((pr) => pr.originalPurchaseId === invRef || pr.originalPurchaseId === p.id)
         .flatMap((pr) => pr.items || [])
-        .filter(
-          (retIt) =>
-            (med && retIt.medicineId === med.id) ||
-            (retIt.medicineName.toLowerCase() === it.name.toLowerCase() &&
-              (!it.batch || retIt.batch === it.batch))
-        )
+        .filter((retIt) => {
+          const matchMedId = med && retIt.medicineId === med.id;
+          const matchName = retIt.medicineName.toLowerCase() === it.name.toLowerCase();
+          const matchBatch = !it.batch || retIt.batch === it.batch;
+          return matchMedId || (matchName && matchBatch);
+        })
         .reduce((sum, retIt) => sum + (Number(retIt.returnedQty) || 0), 0);
 
       const returnable = Math.max(0, origQty - alreadyReturned);
+      const currentStockOnHand = Number(med?.stock) || 0;
 
       return {
         medicineId: med?.id || "",
         medicineName: it.name,
+        manufacturer: med?.company || "",
         batch: it.batch || med?.batch || "",
         expiry: it.expiry || med?.expiry || "",
         originalQty: origQty,
         alreadyReturnedQty: alreadyReturned,
         returnableQty: returnable,
-        currentStock: Number(med?.stock) || 0,
+        currentStock: currentStockOnHand,
         returnQty: 0,
         purchaseRate: Number(it.rate) || 0,
         gst: Number(it.gst) || 0,
@@ -169,8 +271,10 @@ function PurchaseReturnsPage() {
 
     setReturnItems(lines);
     setReason("");
+    setReturnDialogOpen(true);
   }
 
+  // Toggle single item selection
   function toggleItem(index: number) {
     setReturnItems((prev) =>
       prev.map((item, i) => {
@@ -186,7 +290,8 @@ function PurchaseReturnsPage() {
     );
   }
 
-  function setQty(index: number, val: number) {
+  // Update item return quantity (capped at min(returnableQty, currentStock))
+  function setItemReturnQty(index: number, val: number) {
     setReturnItems((prev) =>
       prev.map((item, i) => {
         if (i !== index) return item;
@@ -201,8 +306,23 @@ function PurchaseReturnsPage() {
     );
   }
 
-  // ── Return totals calculation ──────────────────────────────────────────────
-  const activeReturns = useMemo(() => {
+  // "Full Return" action: select all remaining returnable units
+  function handleSelectFullReturn() {
+    setReturnItems((prev) =>
+      prev.map((item) => {
+        const maxCanReturn = Math.min(item.returnableQty, item.currentStock);
+        return {
+          ...item,
+          selected: maxCanReturn > 0,
+          returnQty: maxCanReturn,
+        };
+      })
+    );
+    toast.info("Selected full remaining returnable quantities for all items");
+  }
+
+  // Calculated totals of selected items
+  const activeReturnSummary = useMemo(() => {
     const selected = returnItems.filter((it) => it.selected && it.returnQty > 0);
     const subTotal = selected.reduce((sum, it) => sum + it.returnQty * it.purchaseRate, 0);
     const gstTotal = selected.reduce(
@@ -210,37 +330,63 @@ function PurchaseReturnsPage() {
       0
     );
     const grandTotal = subTotal + gstTotal;
-    return { items: selected, subTotal, gstTotal, grandTotal };
+    const totalUnits = selected.reduce((sum, it) => sum + it.returnQty, 0);
+    return { items: selected, subTotal, gstTotal, grandTotal, totalUnits };
   }, [returnItems]);
 
-  // ── Confirm Return Action ──────────────────────────────────────────────────
+  // Confirm Return: Revalidates stock, deducts inventory, records debit note
   async function handleConfirmReturn() {
-    if (!selectedPurchase) return toast.error("Please select an original invoice");
-    if (activeReturns.items.length === 0) return toast.error("Select at least one item to return");
-    if (!reason.trim()) return toast.error("Please provide a return reason");
+    if (!isShopAdmin) {
+      toast.error("Access Denied: Only authorized Shop Admin accounts can confirm purchase returns.");
+      return;
+    }
 
-    // Validation: return quantity must never exceed eligible purchased / returnable quantity
-    for (const it of activeReturns.items) {
+    if (!selectedPurchase) {
+      toast.error("Please select an original invoice");
+      return;
+    }
+    if (activeReturnSummary.items.length === 0) {
+      toast.error("Select at least one medicine item to return");
+      return;
+    }
+    if (!reason.trim()) {
+      toast.error("Return reason is mandatory");
+      return;
+    }
+
+    // Revalidate live stock & returnable quantities
+    for (const it of activeReturnSummary.items) {
       if (it.returnQty > it.returnableQty) {
-        return toast.error(
+        toast.error(
           `Return quantity for ${it.medicineName} (${it.returnQty}) cannot exceed remaining returnable quantity (${it.returnableQty})!`
         );
+        return;
       }
-      if (it.returnQty > it.currentStock) {
-        return toast.error(
-          `Cannot return ${it.returnQty} units of ${it.medicineName}. Only ${it.currentStock} in stock!`
+
+      // Check current in-store stock
+      const liveMed = medicines.find(
+        (m) =>
+          (it.medicineId && m.id === it.medicineId) ||
+          (m.name.toLowerCase() === it.medicineName.toLowerCase() && m.batch === it.batch)
+      );
+      const liveStock = liveMed ? Number(liveMed.stock) || 0 : 0;
+      if (it.returnQty > liveStock) {
+        toast.error(
+          `Cannot return ${it.returnQty} units of ${it.medicineName}. Only ${liveStock} units currently in stock!`
         );
+        return;
       }
     }
 
-    setSaving(true);
+    setIsSaving(true);
+    const toastId = toast.loading("Processing supplier return & debit note...");
     try {
       const res = await actions.createPurchaseReturn(
         {
           originalPurchaseId: selectedPurchase.invoiceNo || selectedPurchase.id,
           supplierId: selectedPurchase.supplierId ?? null,
           supplierName: selectedPurchase.supplier,
-          returnItems: activeReturns.items.map((it) => ({
+          returnItems: activeReturnSummary.items.map((it) => ({
             medicineId: it.medicineId,
             medicineName: it.medicineName,
             batch: it.batch,
@@ -253,42 +399,39 @@ function PurchaseReturnsPage() {
           })),
           reason: reason.trim(),
         },
-        me ? { id: me.id, name: me.name } : undefined
+        currentUser
+          ? { id: currentUser.id, name: currentUser.name }
+          : { id: "admin", name: "Shop Admin" }
       );
 
       if (res.error && !res.permissionDenied) {
-        toast.error(`Purchase return could not be saved: ${res.error}`);
+        toast.error(`Purchase return could not be saved: ${res.error}`, { id: toastId });
         return;
       }
 
-      if (res.permissionDenied) {
-        toast.warning(
-          `Purchase Return ${res.ret.returnNo} recorded & stock deducted! (Notice: Run Supabase SQL grant for table purchase_returns)`,
-          { duration: 8000 }
-        );
-      } else {
-        toast.success(`Purchase Return ${res.ret.returnNo} processed! Stock updated ✓`);
-      }
+      toast.success(
+        `Supplier Return Debit Note ${res.ret.returnNo} created! Stock decreased for ${activeReturnSummary.totalUnits} units.`,
+        { id: toastId }
+      );
 
-      setCreateOpen(false);
-      setSelectedSupplierId("");
+      setReturnDialogOpen(false);
       setSelectedPurchase(null);
-      setInvoiceSearchQuery("");
       setReturnItems([]);
       setReason("");
       actions.syncMedicines();
+      actions.syncPurchaseReturns();
+      setActiveTab("return_history");
     } catch (err: any) {
-      toast.error(err?.message || "Failed to process return");
+      toast.error(err?.message || "Failed to process return", { id: toastId });
     } finally {
-      setSaving(false);
+      setIsSaving(false);
     }
   }
 
-  // ── History Filter ─────────────────────────────────────────────────────────
+  // Filtered History
   const filteredHistory = useMemo(() => {
     const q = historySearch.toLowerCase().trim();
     return purchaseReturns.filter((r) => {
-      // Supplier filter
       if (historySupplierFilter !== "all") {
         const matchesSupplier =
           r.supplierId === historySupplierFilter ||
@@ -297,12 +440,10 @@ function PurchaseReturnsPage() {
         if (!matchesSupplier) return false;
       }
 
-      // Date filter
       if (historyDateFilter && r.returnDate) {
         if (!r.returnDate.startsWith(historyDateFilter)) return false;
       }
 
-      // Search: Invoice, Supplier, Medicine Name, Batch, Return #, Reason
       if (!q) return true;
 
       const basicMatch =
@@ -319,23 +460,21 @@ function PurchaseReturnsPage() {
 
       return basicMatch || itemMatch;
     });
-  }, [purchaseReturns, historySearch, historySupplierFilter, historyDateFilter]);
+  }, [purchaseReturns, historySupplierFilter, historyDateFilter, historySearch]);
 
-  // KPIs
-  const totalReturnValue = purchaseReturns.reduce((s, r) => s + (Number(r.returnAmount) || 0), 0);
-  const totalReturnGst = purchaseReturns.reduce((s, r) => s + (Number(r.gstAmount) || 0), 0);
-  const totalReturnCount = purchaseReturns.length;
+  const totalReturnValue = purchaseReturns.reduce((sum, r) => sum + (Number(r.returnAmount) || 0), 0);
+  const totalReturnGst = purchaseReturns.reduce((sum, r) => sum + (Number(r.gstAmount) || 0), 0);
 
   return (
-    <div className="p-4 lg:p-6 space-y-6">
-      {/* ── Top Header ──────────────────────────────────────────────────────── */}
-      <div className="flex items-center justify-between flex-wrap gap-4">
+    <div className="p-4 sm:p-6 space-y-6 max-w-7xl mx-auto">
+      {/* ── Page Header ──────────────────────────────────────────────────────── */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <RotateCcw className="h-6 w-6 text-primary" /> Supplier Purchase Returns
+          <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
+            <RotateCcw className="h-6 w-6 text-primary" /> Purchase Returns & Debit Notes
           </h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            Return stock to suppliers, generate debit notes, and automatically update inventory.
+            Return damaged, near-expiry, or excess medicines to suppliers with automatic inventory deduction and debit note vouchers.
           </p>
         </div>
 
@@ -343,41 +482,30 @@ function PurchaseReturnsPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => actions.syncPurchaseReturns()}
-            className="gap-1.5"
+            onClick={() => {
+              actions.syncPurchases();
+              actions.syncPurchaseReturns();
+              actions.syncMedicines();
+              toast.success("Synchronized with database");
+            }}
+            className="gap-1.5 text-xs"
           >
-            <RefreshCcw className="h-4 w-4" /> Refresh
+            <RefreshCcw className="h-3.5 w-3.5" /> Refresh
           </Button>
-          {canCreate && (
-            <Button
-              size="sm"
-              onClick={() => {
-                setCreateOpen(true);
-                setSelectedSupplierId("");
-                setSelectedPurchase(null);
-                setInvoiceSearchQuery("");
-                setReturnItems([]);
-                setReason("");
-              }}
-              className="gap-1.5 shadow-sm bg-primary text-primary-foreground"
-            >
-              <RotateCcw className="h-4 w-4" /> New Purchase Return
-            </Button>
-          )}
         </div>
       </div>
 
-      {/* ── KPI Summary Cards ───────────────────────────────────────────────── */}
+      {/* ── KPI Cards ───────────────────────────────────────────────────────── */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <Card className="p-4 bg-card/60 backdrop-blur border">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-              Total Returns
+              Total Supplier Returns
             </span>
             <RotateCcw className="h-4 w-4 text-primary opacity-80" />
           </div>
-          <div className="mt-2 text-2xl font-bold">{totalReturnCount}</div>
-          <div className="text-xs text-muted-foreground mt-1">Processed supplier return vouchers</div>
+          <div className="mt-2 text-2xl font-bold">{purchaseReturns.length}</div>
+          <div className="text-xs text-muted-foreground mt-1">Processed supplier return debit vouchers</div>
         </Card>
 
         <Card className="p-4 bg-card/60 backdrop-blur border">
@@ -403,491 +531,637 @@ function PurchaseReturnsPage() {
           <div className="mt-2 text-2xl font-bold text-amber-600 tabular-nums">
             ₹{totalReturnGst.toFixed(2)}
           </div>
-          <div className="text-xs text-muted-foreground mt-1">Input tax credit adjustments</div>
+          <div className="text-xs text-muted-foreground mt-1">Input tax credit reversals</div>
         </Card>
       </div>
 
-      {/* ── Search Bar & History Table ───────────────────────────────────────── */}
-      <Card className="overflow-hidden border shadow-sm">
-        <div className="p-3.5 bg-muted/40 border-b flex items-center justify-between flex-wrap gap-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full max-w-2xl">
-            {/* Search Query */}
-            <div className="relative">
-              <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder="Search Return #, Supplier, Invoice, Medicine, Batch…"
-                value={historySearch}
-                onChange={(e) => setHistorySearch(e.target.value)}
-                className="pl-9 h-9 text-xs bg-background"
-              />
+      {/* ── Authorization Notice Banner ─────────────────────────────────────── */}
+      {!isShopAdmin && (
+        <Card className="p-3.5 bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900 flex items-center gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0" />
+          <span>
+            <strong>Role Restriction:</strong> You are logged in with employee permissions. Only authorized <strong>Shop Admin</strong> accounts can initiate or confirm purchase returns to suppliers.
+          </span>
+        </Card>
+      )}
+
+      {/* ── Tab Switcher: Eligible Invoices vs Return History ───────────────── */}
+      <div className="flex items-center gap-2 border-b pb-1">
+        <Button
+          variant={activeTab === "eligible_invoices" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setActiveTab("eligible_invoices")}
+          className={cn(
+            "gap-2 text-xs",
+            activeTab === "eligible_invoices" && "bg-primary text-primary-foreground font-semibold"
+          )}
+        >
+          <PackageCheck className="h-4 w-4" /> 1. Eligible Purchase Invoices ({filteredPurchases.length})
+        </Button>
+
+        <Button
+          variant={activeTab === "return_history" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setActiveTab("return_history")}
+          className={cn(
+            "gap-2 text-xs",
+            activeTab === "return_history" && "bg-primary text-primary-foreground font-semibold"
+          )}
+        >
+          <FileText className="h-4 w-4" /> 2. Processed Return Vouchers & Debit Notes ({filteredHistory.length})
+        </Button>
+      </div>
+
+      {/* ── TAB 1: ELIGIBLE PURCHASE INVOICES ───────────────────────────────── */}
+      {activeTab === "eligible_invoices" && (
+        <div className="space-y-4">
+          {/* Filters Bar for Invoices */}
+          <Card className="p-3.5 border bg-muted/30">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              {/* Search Query */}
+              <div className="relative lg:col-span-2">
+                <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  placeholder="Search supplier name, phone, invoice #, medicine..."
+                  value={invoiceSearch}
+                  onChange={(e) => setInvoiceSearch(e.target.value)}
+                  className="pl-9 h-9 text-xs bg-background"
+                />
+              </div>
+
+              {/* Supplier Filter */}
+              <div>
+                <Select value={supplierFilter} onValueChange={setSupplierFilter}>
+                  <SelectTrigger className="h-9 text-xs bg-background">
+                    <SelectValue placeholder="All Suppliers" />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-56">
+                    <SelectItem value="all">All Suppliers</SelectItem>
+                    {suppliers.map((s) => (
+                      <SelectItem key={s.id} value={s.id || s.name}>
+                        {s.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {/* Return Status Filter */}
+              <div>
+                <Select value={returnStatusFilter} onValueChange={(v: any) => setReturnStatusFilter(v)}>
+                  <SelectTrigger className="h-9 text-xs bg-background">
+                    <SelectValue placeholder="All Return Status" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Status</SelectItem>
+                    <SelectItem value="eligible">Return Eligible (Full Stock)</SelectItem>
+                    <SelectItem value="partial">Partially Returned</SelectItem>
+                    <SelectItem value="full">Fully Returned</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {/* Expiry Filter */}
+              <div>
+                <Select value={expiryFilter} onValueChange={(v: any) => setExpiryFilter(v)}>
+                  <SelectTrigger className="h-9 text-xs bg-background">
+                    <SelectValue placeholder="All Expiry Status" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Expiry</SelectItem>
+                    <SelectItem value="near_expiry">Has Near Expiry (&lt;90 days)</SelectItem>
+                    <SelectItem value="expired">Has Expired Items</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
+          </Card>
 
-            {/* Supplier Filter */}
-            <div>
-              <Select value={historySupplierFilter} onValueChange={setHistorySupplierFilter}>
-                <SelectTrigger className="h-9 text-xs bg-background">
-                  <SelectValue placeholder="All Suppliers" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Suppliers</SelectItem>
-                  {suppliers.map((s) => (
-                    <SelectItem key={s.id} value={s.id || s.name}>
-                      {s.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+          {/* Invoices Table */}
+          <Card className="overflow-hidden border shadow-sm">
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/50 text-xs">
+                    <TableHead className="font-semibold">Invoice #</TableHead>
+                    <TableHead className="font-semibold">Date</TableHead>
+                    <TableHead className="font-semibold">Supplier Name & Phone</TableHead>
+                    <TableHead className="font-semibold">Medicines & Batches</TableHead>
+                    <TableHead className="text-center font-semibold">Purchased Units</TableHead>
+                    <TableHead className="text-center font-semibold">Already Returned</TableHead>
+                    <TableHead className="text-center font-semibold">Remaining Returnable</TableHead>
+                    <TableHead className="text-right font-semibold">Total Invoice</TableHead>
+                    <TableHead className="text-center font-semibold">Status</TableHead>
+                    <TableHead className="text-right font-semibold">Action</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredPurchases.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={10} className="text-center py-12 text-muted-foreground text-xs">
+                        No purchase invoices found matching your search and filter criteria.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    filteredPurchases.map((p) => {
+                      const isFullyReturned = p.returnStatus === "full";
+                      return (
+                        <TableRow key={p.id} className="text-xs hover:bg-muted/30 transition-colors">
+                          <TableCell className="font-mono font-medium text-foreground">
+                            {p.invoiceNo || p.id}
+                          </TableCell>
 
-            {/* Date Filter */}
-            <div className="flex items-center gap-1.5">
-              <Input
-                type="date"
-                value={historyDateFilter}
-                onChange={(e) => setHistoryDateFilter(e.target.value)}
-                className="h-9 text-xs bg-background"
-              />
-              {historyDateFilter && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setHistoryDateFilter("")}
-                  className="h-9 px-2 text-xs text-muted-foreground"
-                >
-                  Clear
-                </Button>
-              )}
-            </div>
-          </div>
+                          <TableCell className="font-mono text-muted-foreground whitespace-nowrap">
+                            {p.date}
+                          </TableCell>
 
-          <div className="text-xs text-muted-foreground">
-            Showing {filteredHistory.length} of {purchaseReturns.length} return records
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <Table>
-            <TableHeader className="bg-muted/30">
-              <TableRow>
-                <TableHead className="w-28">Return #</TableHead>
-                <TableHead className="w-28">Date</TableHead>
-                <TableHead>Supplier</TableHead>
-                <TableHead>Original Invoice</TableHead>
-                <TableHead className="text-center">Items</TableHead>
-                <TableHead className="text-right">Return Amt</TableHead>
-                <TableHead className="text-right">GST</TableHead>
-                <TableHead>Reason</TableHead>
-                <TableHead className="w-24 text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {filteredHistory.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={9} className="text-center py-12 text-muted-foreground">
-                    <Truck className="h-8 w-8 mx-auto mb-2 opacity-30" />
-                    No supplier purchase returns found matching filters.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                filteredHistory.map((ret) => {
-                  const isExpanded = expandedReturn === ret.id;
-                  const totalUnits = (ret.items || []).reduce((s, it) => s + (it.returnedQty || 0), 0);
-                  return (
-                    <>
-                      <TableRow key={ret.id} className="hover:bg-muted/40 transition-colors">
-                        <TableCell className="font-mono text-xs font-semibold text-primary">
-                          {ret.returnNo}
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
-                          {ret.returnDate ? ret.returnDate.slice(0, 10) : "—"}
-                        </TableCell>
-                        <TableCell className="font-medium text-sm">
-                          <div className="flex items-center gap-1.5">
-                            <Truck className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            <span>{ret.supplierName || "—"}</span>
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-xs font-mono text-muted-foreground">
-                          {ret.originalPurchaseId || "—"}
-                        </TableCell>
-                        <TableCell className="text-center">
-                          <Badge variant="secondary" className="text-[11px] font-medium">
-                            {ret.items?.length || 0} meds · {totalUnits} units
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-right font-semibold text-sm tabular-nums text-foreground">
-                          ₹{Number(ret.returnAmount || 0).toFixed(2)}
-                        </TableCell>
-                        <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
-                          ₹{Number(ret.gstAmount || 0).toFixed(2)}
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground max-w-xs truncate" title={ret.reason}>
-                          {ret.reason || "—"}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-muted-foreground"
-                              title="Toggle Items"
-                              onClick={() => setExpandedReturn(isExpanded ? null : ret.id)}
-                            >
-                              {isExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-                            </Button>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-destructive hover:bg-destructive/10"
-                              title="Delete Record"
-                              onClick={async () => {
-                                if (confirm(`Delete Purchase Return ${ret.returnNo}? (Note: Stock is not re-added)`)) {
-                                  const res = await actions.deletePurchaseReturn(
-                                    ret.id,
-                                    me ? { id: me.id, name: me.name } : undefined
-                                  );
-                                  if (res?.error) toast.error(res.error);
-                                  else toast.success("Return record removed");
-                                }
-                              }}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-
-                      {/* Expanded row with returned item details */}
-                      {isExpanded && (
-                        <TableRow className="bg-muted/20">
-                          <TableCell colSpan={9} className="p-3">
-                            <div className="rounded border bg-background/80 p-3 space-y-2">
-                              <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground border-b pb-1.5">
-                                <span>Returned Items Breakdown</span>
-                                <span>Processed by: {ret.processedByName || "Admin"}</span>
+                          <TableCell>
+                            <div className="font-semibold text-foreground">{p.supplier}</div>
+                            {p.phone && (
+                              <div className="text-[11px] text-muted-foreground font-mono">
+                                📞 {p.phone}
                               </div>
-                              <Table>
-                                <TableHeader>
-                                  <TableRow className="text-[11px] text-muted-foreground">
-                                    <TableHead>Medicine Name</TableHead>
-                                    <TableHead>Batch</TableHead>
-                                    <TableHead className="text-center">Returned Qty (Units)</TableHead>
-                                    <TableHead className="text-right">P. Rate</TableHead>
-                                    <TableHead className="text-center">GST %</TableHead>
-                                    <TableHead className="text-right">Total Debit</TableHead>
-                                  </TableRow>
-                                </TableHeader>
-                                <TableBody>
-                                  {(ret.items || []).map((it, idx) => (
-                                    <TableRow key={idx} className="text-xs">
-                                      <TableCell className="font-medium">{it.medicineName}</TableCell>
-                                      <TableCell className="font-mono text-muted-foreground">{it.batch || "—"}</TableCell>
-                                      <TableCell className="text-center font-semibold">{it.returnedQty}</TableCell>
-                                      <TableCell className="text-right tabular-nums">₹{it.purchaseRate?.toFixed(2)}</TableCell>
-                                      <TableCell className="text-center">{it.gst}%</TableCell>
-                                      <TableCell className="text-right font-semibold tabular-nums text-foreground">
-                                        ₹{it.returnAmount?.toFixed(2)}
-                                      </TableCell>
-                                    </TableRow>
-                                  ))}
-                                </TableBody>
-                              </Table>
+                            )}
+                          </TableCell>
+
+                          <TableCell className="max-w-[260px]">
+                            <div className="space-y-1">
+                              {(p.items || []).slice(0, 3).map((it, idx) => (
+                                <div key={idx} className="flex items-center justify-between text-[11px]">
+                                  <span className="font-medium truncate mr-2">{it.name}</span>
+                                  <span className="text-muted-foreground font-mono shrink-0">
+                                    B:{it.batch} · Exp:{it.expiry || "—"}
+                                  </span>
+                                </div>
+                              ))}
+                              {(p.items || []).length > 3 && (
+                                <div className="text-[10px] text-muted-foreground italic">
+                                  +{(p.items || []).length - 3} more items
+                                </div>
+                              )}
                             </div>
                           </TableCell>
-                        </TableRow>
-                      )}
-                    </>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-        </div>
-      </Card>
 
-      {/* ── Create Purchase Return Dialog ───────────────────────────────────── */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+                          <TableCell className="text-center font-medium tabular-nums">
+                            {p.totalPurchasedUnits}
+                          </TableCell>
+
+                          <TableCell className="text-center tabular-nums text-muted-foreground">
+                            {p.totalReturnedUnits > 0 ? (
+                              <span className="text-amber-600 font-semibold">{p.totalReturnedUnits}</span>
+                            ) : (
+                              "0"
+                            )}
+                          </TableCell>
+
+                          <TableCell className="text-center tabular-nums font-bold">
+                            <span
+                              className={cn(
+                                "px-2 py-0.5 rounded text-[11px]",
+                                p.remainingReturnableUnits > 0
+                                  ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                                  : "bg-muted text-muted-foreground"
+                              )}
+                            >
+                              {p.remainingReturnableUnits}
+                            </span>
+                          </TableCell>
+
+                          <TableCell className="text-right font-bold tabular-nums text-foreground">
+                            ₹{Number(p.total || 0).toFixed(2)}
+                          </TableCell>
+
+                          <TableCell className="text-center">
+                            {p.returnStatus === "full" ? (
+                              <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-700">
+                                Fully Returned
+                              </Badge>
+                            ) : p.returnStatus === "partial" ? (
+                              <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200">
+                                Partially Returned
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="text-[10px] bg-emerald-50 text-emerald-700 border-emerald-200">
+                                Return Eligible
+                              </Badge>
+                            )}
+                          </TableCell>
+
+                          <TableCell className="text-right">
+                            <Button
+                              size="sm"
+                              disabled={!isShopAdmin || isFullyReturned || p.remainingReturnableUnits <= 0}
+                              onClick={() => handleInitiateReturn(p)}
+                              className="h-7 px-2.5 text-xs gap-1 shadow-sm bg-primary text-primary-foreground disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" /> Return Items
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* ── TAB 2: PROCESSED RETURN VOUCHERS & DEBIT NOTES ──────────────────── */}
+      {activeTab === "return_history" && (
+        <Card className="overflow-hidden border shadow-sm">
+          <div className="p-3.5 bg-muted/40 border-b flex items-center justify-between flex-wrap gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full max-w-2xl">
+              <div className="relative">
+                <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  placeholder="Search Return #, Supplier, Invoice, Medicine..."
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  className="pl-9 h-9 text-xs bg-background"
+                />
+              </div>
+
+              <div>
+                <Select value={historySupplierFilter} onValueChange={setHistorySupplierFilter}>
+                  <SelectTrigger className="h-9 text-xs bg-background">
+                    <SelectValue placeholder="All Suppliers" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Suppliers</SelectItem>
+                    {suppliers.map((s) => (
+                      <SelectItem key={s.id} value={s.id || s.name}>
+                        {s.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="date"
+                  value={historyDateFilter}
+                  onChange={(e) => setHistoryDateFilter(e.target.value)}
+                  className="h-9 text-xs bg-background"
+                />
+                {historyDateFilter && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setHistoryDateFilter("")}
+                    className="h-9 px-2 text-xs"
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-muted/50 text-xs">
+                  <TableHead className="w-8"></TableHead>
+                  <TableHead className="font-semibold">Return Voucher #</TableHead>
+                  <TableHead className="font-semibold">Date</TableHead>
+                  <TableHead className="font-semibold">Supplier Name</TableHead>
+                  <TableHead className="font-semibold">Original Invoice</TableHead>
+                  <TableHead className="text-center font-semibold">Items Count</TableHead>
+                  <TableHead className="text-right font-semibold">Debit Total</TableHead>
+                  <TableHead className="text-right font-semibold">Reversed GST</TableHead>
+                  <TableHead className="font-semibold">Reason</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredHistory.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={9} className="text-center py-12 text-muted-foreground text-xs">
+                      No supplier return debit note records found.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  filteredHistory.map((ret) => {
+                    const isExpanded = expandedReturn === ret.id;
+                    const dateStr = ret.returnDate ? ret.returnDate.slice(0, 10) : "";
+                    const totalQty = (ret.items || []).reduce(
+                      (sum, it) => sum + (Number(it.returnedQty) || 0),
+                      0
+                    );
+
+                    return (
+                      <>
+                        <TableRow
+                          key={ret.id}
+                          className={cn(
+                            "text-xs cursor-pointer hover:bg-muted/40 transition-colors",
+                            isExpanded && "bg-muted/30"
+                          )}
+                          onClick={() => setExpandedReturn(isExpanded ? null : ret.id)}
+                        >
+                          <TableCell className="w-8 p-2 text-center text-muted-foreground">
+                            {isExpanded ? (
+                              <ChevronUp className="h-4 w-4" />
+                            ) : (
+                              <ChevronDown className="h-4 w-4" />
+                            )}
+                          </TableCell>
+
+                          <TableCell className="font-mono font-bold text-primary">
+                            {ret.returnNo}
+                          </TableCell>
+
+                          <TableCell className="font-mono text-muted-foreground whitespace-nowrap">
+                            {dateStr}
+                          </TableCell>
+
+                          <TableCell className="font-medium text-foreground">
+                            {ret.supplierName}
+                          </TableCell>
+
+                          <TableCell className="font-mono text-muted-foreground">
+                            {ret.originalPurchaseId}
+                          </TableCell>
+
+                          <TableCell className="text-center font-medium">
+                            {ret.items?.length || 0} ({totalQty} units)
+                          </TableCell>
+
+                          <TableCell className="text-right font-bold tabular-nums text-foreground">
+                            ₹{Number(ret.returnAmount || 0).toFixed(2)}
+                          </TableCell>
+
+                          <TableCell className="text-right font-medium tabular-nums text-amber-600">
+                            ₹{Number(ret.gstAmount || 0).toFixed(2)}
+                          </TableCell>
+
+                          <TableCell className="max-w-[200px] truncate text-muted-foreground" title={ret.reason}>
+                            {ret.reason}
+                          </TableCell>
+                        </TableRow>
+
+                        {/* Expanded details */}
+                        {isExpanded && (
+                          <TableRow className="bg-muted/20">
+                            <TableCell colSpan={9} className="p-3">
+                              <div className="rounded border bg-background/95 p-3 space-y-2">
+                                <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground border-b pb-1.5">
+                                  <span>Supplier Debit Note Breakdown</span>
+                                  <span>Processed By: {ret.processedByName || "Shop Admin"}</span>
+                                </div>
+                                <Table>
+                                  <TableHeader>
+                                    <TableRow className="text-[11px] text-muted-foreground">
+                                      <TableHead>Medicine Name</TableHead>
+                                      <TableHead>Batch</TableHead>
+                                      <TableHead>Expiry</TableHead>
+                                      <TableHead className="text-center">Returned Qty</TableHead>
+                                      <TableHead className="text-right">Purchase Rate</TableHead>
+                                      <TableHead className="text-center">GST %</TableHead>
+                                      <TableHead className="text-right">Debit Total</TableHead>
+                                    </TableRow>
+                                  </TableHeader>
+                                  <TableBody>
+                                    {(ret.items || []).map((it, idx) => (
+                                      <TableRow key={idx} className="text-xs">
+                                        <TableCell className="font-medium">{it.medicineName}</TableCell>
+                                        <TableCell className="font-mono text-muted-foreground">{it.batch || "—"}</TableCell>
+                                        <TableCell className="font-mono text-muted-foreground">{it.expiry || "—"}</TableCell>
+                                        <TableCell className="text-center font-bold text-rose-600">{it.returnedQty}</TableCell>
+                                        <TableCell className="text-right tabular-nums">₹{Number(it.purchaseRate || 0).toFixed(2)}</TableCell>
+                                        <TableCell className="text-center">{it.gst}%</TableCell>
+                                        <TableCell className="text-right font-bold tabular-nums text-foreground">
+                                          ₹{Number(it.returnAmount || 0).toFixed(2)}
+                                        </TableCell>
+                                      </TableRow>
+                                    ))}
+                                  </TableBody>
+                                </Table>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </Card>
+      )}
+
+      {/* ── DIALOG: MULTIPLE MEDICINE RETURN SELECTION ──────────────────────── */}
+      <Dialog open={returnDialogOpen} onOpenChange={setReturnDialogOpen}>
         <DialogContent className="max-w-4xl max-h-[92vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-lg">
-              <RotateCcw className="h-5 w-5 text-primary" /> Create Supplier Purchase Return
+              <RotateCcw className="h-5 w-5 text-primary" /> Return Medicines to Supplier
             </DialogTitle>
             <DialogDescription>
-              Select supplier first, pick their original invoice, enter return quantities (up to available
-              limit), and finalize debit.
+              Select individual medicines or full return from invoice{" "}
+              <strong>{selectedPurchase?.invoiceNo || selectedPurchase?.id}</strong> (Supplier:{" "}
+              <strong>{selectedPurchase?.supplier}</strong>).
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 pt-2">
-            {/* Step 1: Select Supplier First (Section 18 requirement) */}
-            <div className="space-y-1.5">
-              <Label className="text-xs font-semibold">
-                Step 1 — Select Supplier <span className="text-destructive">*</span>
-              </Label>
-              <Select
-                value={selectedSupplierId}
-                onValueChange={(val) => {
-                  setSelectedSupplierId(val);
-                  setSelectedPurchase(null);
-                  setInvoiceSearchQuery("");
-                  setReturnItems([]);
-                }}
+            {/* Quick Actions Header */}
+            <div className="flex items-center justify-between bg-muted/40 p-2.5 rounded-lg border text-xs">
+              <span className="text-muted-foreground">
+                Invoice Total: <strong>₹{Number(selectedPurchase?.total || 0).toFixed(2)}</strong> · Date:{" "}
+                <strong>{selectedPurchase?.date}</strong>
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleSelectFullReturn}
+                className="h-7 text-xs bg-background"
               >
-                <SelectTrigger className="text-xs">
-                  <SelectValue placeholder="Choose Supplier to begin return..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {suppliers.map((s) => (
-                    <SelectItem key={s.id} value={s.id || s.name}>
-                      {s.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                Select Full Remaining Quantities
+              </Button>
             </div>
 
-            {/* Step 2: Search and Select Invoice belonging STRICTLY to Selected Supplier */}
-            {selectedSupplierId && (
-              <div className="space-y-1.5 p-3 rounded-lg border bg-muted/20">
-                <div className="flex items-center justify-between">
-                  <Label className="text-xs font-semibold">
-                    Step 2 — Select Supplier Invoice <span className="text-destructive">*</span>
-                  </Label>
-                  <span className="text-xs text-muted-foreground">
-                    Invoices found: <strong>{supplierInvoices.length}</strong>
-                  </span>
-                </div>
+            {/* Medicines Selection Table */}
+            <div className="border rounded-md overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/50 text-[11px]">
+                    <TableHead className="w-8">Select</TableHead>
+                    <TableHead>Medicine Name</TableHead>
+                    <TableHead>Batch</TableHead>
+                    <TableHead>Expiry</TableHead>
+                    <TableHead className="text-center">Purchased</TableHead>
+                    <TableHead className="text-center">Already Ret.</TableHead>
+                    <TableHead className="text-center">Remaining</TableHead>
+                    <TableHead className="text-center">In Stock</TableHead>
+                    <TableHead className="text-center w-28">Return Qty</TableHead>
+                    <TableHead className="text-right">Rate</TableHead>
+                    <TableHead className="text-right">Return Value</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {returnItems.map((item, idx) => {
+                    const isExceeded = item.returnQty > item.returnableQty || item.returnQty > item.currentStock;
+                    const maxAllowed = Math.min(item.returnableQty, item.currentStock);
+                    const itemValue = item.returnQty * item.purchaseRate;
+                    const itemGst = itemValue * (item.gst / 100);
+                    const itemTotal = itemValue + itemGst;
 
-                <div className="relative">
-                  <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    placeholder="Search invoice number from this supplier..."
-                    value={invoiceSearchQuery}
-                    onChange={(e) => setInvoiceSearchQuery(e.target.value)}
-                    className="pl-9 h-8 text-xs bg-background"
-                  />
-                </div>
+                    return (
+                      <TableRow
+                        key={idx}
+                        className={cn(
+                          "text-xs transition-colors",
+                          item.selected && "bg-primary/5 font-medium"
+                        )}
+                      >
+                        <TableCell className="p-2 text-center">
+                          <input
+                            type="checkbox"
+                            checked={item.selected}
+                            disabled={maxAllowed <= 0}
+                            onChange={() => toggleItem(idx)}
+                            className="h-4 w-4 rounded accent-primary cursor-pointer disabled:opacity-30"
+                          />
+                        </TableCell>
 
-                {/* Invoices List for Selected Supplier */}
-                <div className="border rounded-md mt-1 divide-y max-h-40 overflow-y-auto bg-background">
-                  {supplierInvoices.length === 0 ? (
-                    <div className="p-3 text-center text-xs text-muted-foreground">
-                      No invoices found for this supplier.
-                    </div>
-                  ) : (
-                    supplierInvoices.map((p) => {
-                      const isSelected = selectedPurchase?.id === p.id;
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => handleSelectPurchase(p)}
-                          className={cn(
-                            "w-full text-left p-2.5 transition-colors flex items-center justify-between text-xs",
-                            isSelected
-                              ? "bg-primary/10 border-l-4 border-primary"
-                              : "hover:bg-muted/60"
+                        <TableCell>
+                          <div className="font-semibold text-foreground">{item.medicineName}</div>
+                          {item.manufacturer && (
+                            <div className="text-[10px] text-muted-foreground">{item.manufacturer}</div>
                           )}
-                        >
-                          <div>
-                            <div className="font-semibold text-foreground">
-                              Invoice: {p.invoiceNo || p.id}
-                            </div>
-                            <div className="text-muted-foreground text-[11px]">
-                              Date: {p.date} · Items: {p.items?.length || 0}
-                            </div>
-                          </div>
-                          <div className="text-right">
-                            <div className="font-semibold text-foreground">₹{p.total.toLocaleString("en-IN")}</div>
-                            {isSelected && (
-                              <Badge className="bg-primary/20 text-primary text-[10px] h-4">Selected</Badge>
+                        </TableCell>
+
+                        <TableCell className="font-mono text-muted-foreground">{item.batch || "—"}</TableCell>
+
+                        <TableCell className="font-mono text-muted-foreground">{item.expiry || "—"}</TableCell>
+
+                        <TableCell className="text-center font-medium">{item.originalQty}</TableCell>
+
+                        <TableCell className="text-center text-muted-foreground">{item.alreadyReturnedQty}</TableCell>
+
+                        <TableCell className="text-center font-bold text-foreground">{item.returnableQty}</TableCell>
+
+                        <TableCell className="text-center">
+                          <span
+                            className={cn(
+                              "text-xs font-semibold",
+                              item.currentStock > 0 ? "text-foreground" : "text-rose-600"
                             )}
-                          </div>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Step 3: Select Medicines & Enter Return Quantities */}
-            {selectedPurchase && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <Label className="text-xs font-semibold">
-                    Step 3 — Select Medicines & Enter Return Quantities
-                  </Label>
-                  <span className="text-xs text-muted-foreground">
-                    Invoice: <strong className="text-foreground">{selectedPurchase.invoiceNo}</strong>
-                  </span>
-                </div>
-
-                <div className="rounded-lg border overflow-hidden">
-                  <Table>
-                    <TableHeader className="bg-muted/50">
-                      <TableRow className="text-xs">
-                        <TableHead className="w-10" />
-                        <TableHead>Medicine</TableHead>
-                        <TableHead>Batch</TableHead>
-                        <TableHead className="text-center">Purchased</TableHead>
-                        <TableHead className="text-center">Already Ret.</TableHead>
-                        <TableHead className="text-center">Returnable</TableHead>
-                        <TableHead className="text-center">In Stock</TableHead>
-                        <TableHead className="text-center w-28">Return Qty (Units)</TableHead>
-                        <TableHead className="text-right">P. Rate</TableHead>
-                        <TableHead className="text-right">Total Debit</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {returnItems.map((item, idx) => {
-                        const lineDebit = item.returnQty * item.purchaseRate * (1 + item.gst / 100);
-                        const maxAllowed = Math.min(item.returnableQty, item.currentStock);
-                        const isExhausted = item.returnableQty <= 0;
-
-                        return (
-                          <TableRow
-                            key={idx}
-                            className={cn(item.selected && "bg-primary/5", isExhausted && "opacity-50")}
                           >
-                            <TableCell>
-                              <input
-                                type="checkbox"
-                                checked={item.selected}
-                                disabled={maxAllowed <= 0}
-                                onChange={() => toggleItem(idx)}
-                                className="h-4 w-4 rounded border-gray-300 text-primary cursor-pointer disabled:opacity-40"
-                              />
-                            </TableCell>
-                            <TableCell>
-                              <div className="font-medium text-xs">{item.medicineName}</div>
-                              <div className="text-[10px] text-muted-foreground">GST {item.gst}%</div>
-                            </TableCell>
-                            <TableCell className="font-mono text-xs">{item.batch || "—"}</TableCell>
-                            <TableCell className="text-center font-mono text-xs">{item.originalQty}</TableCell>
-                            <TableCell className="text-center font-mono text-xs text-muted-foreground">
-                              {item.alreadyReturnedQty}
-                            </TableCell>
-                            <TableCell className="text-center font-mono text-xs font-semibold text-emerald-600">
-                              {item.returnableQty}
-                            </TableCell>
-                            <TableCell className="text-center font-mono text-xs">
-                              <Badge
-                                variant={item.currentStock > 0 ? "outline" : "destructive"}
-                                className="text-[10px] px-1.5 py-0"
-                              >
-                                {item.currentStock}
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="text-center">
-                              <Input
-                                type="number"
-                                min={0}
-                                max={maxAllowed}
-                                disabled={maxAllowed <= 0}
-                                value={item.returnQty || ""}
-                                placeholder="0"
-                                onFocus={(e) => e.target.select()}
-                                onChange={(e) => setQty(idx, parseInt(e.target.value, 10) || 0)}
-                                className="h-8 w-16 mx-auto text-center text-xs font-semibold [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                              />
-                            </TableCell>
-                            <TableCell className="text-right text-xs tabular-nums">
-                              ₹{item.purchaseRate.toFixed(2)}
-                            </TableCell>
-                            <TableCell className="text-right font-semibold text-xs tabular-nums text-foreground">
-                              {item.returnQty > 0 ? `₹${lineDebit.toFixed(2)}` : "—"}
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
-                </div>
+                            {item.currentStock}
+                          </span>
+                        </TableCell>
 
-                {/* Return Totals Summary */}
-                {activeReturns.items.length > 0 && (
-                  <div className="rounded-lg border bg-muted/30 p-3 space-y-1.5 text-xs">
-                    <div className="flex justify-between text-muted-foreground">
-                      <span>Items to Return</span>
-                      <span className="font-medium text-foreground">
-                        {activeReturns.items.length} item(s) · {activeReturns.items.reduce((s, it) => s + it.returnQty, 0)} units
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-muted-foreground">
-                      <span>Sub-Total (Taxable)</span>
-                      <span className="font-medium tabular-nums">₹{activeReturns.subTotal.toFixed(2)}</span>
-                    </div>
-                    <div className="flex justify-between text-muted-foreground">
-                      <span>GST Reversal</span>
-                      <span className="tabular-nums text-amber-600 font-medium">₹{activeReturns.gstTotal.toFixed(2)}</span>
-                    </div>
-                    <div className="flex justify-between font-bold text-sm border-t pt-1.5 text-foreground">
-                      <span>Total Debit Amount</span>
-                      <span className="tabular-nums text-primary">₹{activeReturns.grandTotal.toFixed(2)}</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+                        {/* Return Qty Input */}
+                        <TableCell className="text-center">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={maxAllowed}
+                            value={item.returnQty}
+                            disabled={maxAllowed <= 0}
+                            onChange={(e) => setItemReturnQty(idx, parseInt(e.target.value) || 0)}
+                            className={cn(
+                              "h-7 text-xs text-center w-20 mx-auto",
+                              isExceeded && "border-rose-500 text-rose-600"
+                            )}
+                          />
+                          {maxAllowed <= 0 && (
+                            <span className="text-[10px] text-muted-foreground block mt-0.5">No stock</span>
+                          )}
+                        </TableCell>
 
-            {/* Step 4: Return Reason */}
-            {selectedPurchase && (
-              <div className="space-y-2">
-                <Label className="text-xs font-semibold">Step 4 — Return Reason</Label>
-                <div className="flex flex-wrap gap-1.5">
-                  {COMMON_REASONS.map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => setReason(r)}
-                      className={cn(
-                        "text-[11px] px-2.5 py-1 rounded-full border transition-colors",
-                        reason === r
-                          ? "bg-primary text-primary-foreground border-primary"
-                          : "bg-muted/50 hover:bg-muted text-muted-foreground"
-                      )}
-                    >
-                      {r}
-                    </button>
-                  ))}
-                </div>
-                <Input
-                  placeholder="Specify or customize reason (e.g. Broken ampoules, near expiry return)..."
-                  value={reason}
-                  onChange={(e) => setReason(e.target.value)}
-                  className="h-8 text-xs"
-                />
-              </div>
-            )}
+                        <TableCell className="text-right tabular-nums">
+                          ₹{item.purchaseRate.toFixed(2)}
+                        </TableCell>
 
-            {/* Inventory impact notice */}
-            {selectedPurchase && activeReturns.items.length > 0 && (
-              <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900">
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
-                <div>
-                  Stock will be <strong>reduced by {activeReturns.items.reduce((s, it) => s + it.returnQty, 0)} base units</strong> across {activeReturns.items.length} medicine(s).
-                  The original purchase invoice will remain intact for audit records.
-                </div>
+                        <TableCell className="text-right tabular-nums font-semibold text-foreground">
+                          ₹{itemTotal.toFixed(2)}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+
+            {/* Mandatory Reason */}
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                Reason for Return <span className="text-destructive">*</span>
+              </Label>
+              <Input
+                placeholder="Specify reason (e.g., Near expiry, damaged packing received)"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                className="text-xs"
+              />
+              <div className="flex flex-wrap gap-1 mt-1">
+                {COMMON_REASONS.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setReason(r)}
+                    className="text-[10px] px-2 py-0.5 rounded bg-muted hover:bg-muted/80 text-muted-foreground border transition-colors"
+                  >
+                    {r}
+                  </button>
+                ))}
               </div>
-            )}
+            </div>
+
+            {/* Debit Voucher Summary Footer */}
+            <div className="p-3 rounded-lg border bg-muted/30 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div>
+                <span className="text-muted-foreground block text-[10px]">Selected Items</span>
+                <span className="text-sm font-bold text-foreground">
+                  {activeReturnSummary.items.length} items ({activeReturnSummary.totalUnits} units)
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground block text-[10px]">Subtotal (Excl. GST)</span>
+                <span className="text-sm font-semibold tabular-nums">
+                  ₹{activeReturnSummary.subTotal.toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground block text-[10px]">Reversed GST</span>
+                <span className="text-sm font-semibold text-amber-600 tabular-nums">
+                  ₹{activeReturnSummary.gstTotal.toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground block text-[10px]">Total Supplier Debit</span>
+                <span className="text-base font-bold text-primary tabular-nums">
+                  ₹{activeReturnSummary.grandTotal.toFixed(2)}
+                </span>
+              </div>
+            </div>
           </div>
 
-          <DialogFooter className="mt-4">
-            <Button variant="outline" size="sm" onClick={() => setCreateOpen(false)}>
+          <DialogFooter className="pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setReturnDialogOpen(false)}
+              className="text-xs"
+            >
               Cancel
             </Button>
             <Button
+              type="button"
               size="sm"
+              disabled={isSaving || activeReturnSummary.items.length === 0}
               onClick={handleConfirmReturn}
-              disabled={saving || !selectedPurchase || activeReturns.items.length === 0 || !reason.trim()}
-              className="gap-1.5 bg-primary text-primary-foreground"
+              className="text-xs bg-primary text-primary-foreground gap-1.5"
             >
-              {saving ? "Processing…" : (
-                <>
-                  <RotateCcw className="h-4 w-4" /> Confirm Return · ₹{activeReturns.grandTotal.toFixed(2)}
-                </>
-              )}
+              {isSaving ? "Processing Return..." : "Confirm & Generate Debit Note"}
             </Button>
           </DialogFooter>
         </DialogContent>
