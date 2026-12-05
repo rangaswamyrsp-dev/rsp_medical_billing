@@ -151,67 +151,67 @@ function CustomersPage() {
           />
         </div>
         <div className="overflow-x-auto">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Phone</TableHead>
-              <TableHead>Doctor</TableHead>
-              <TableHead className="text-center">Visits</TableHead>
-              <TableHead className="text-right">Total Spent</TableHead>
-              <TableHead className="text-right">Balance</TableHead>
-              <TableHead className="w-12" />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading && (
+          <Table>
+            <TableHeader>
               <TableRow>
-                <TableCell colSpan={7} className="text-center py-10 text-muted-foreground">
-                  <div className="flex items-center justify-center gap-2">
-                    <Loader2 className="h-5 w-5 animate-spin text-primary" />
-                    <span>Loading customers from database...</span>
-                  </div>
-                </TableCell>
+                <TableHead>Name</TableHead>
+                <TableHead>Phone</TableHead>
+                <TableHead>Doctor</TableHead>
+                <TableHead className="text-center">Visits</TableHead>
+                <TableHead className="text-right">Total Spent</TableHead>
+                <TableHead className="text-right">Balance</TableHead>
+                <TableHead className="w-12" />
               </TableRow>
-            )}
-            {!loading && filtered.map((c) => (
-              <TableRow key={c.id}>
-                <TableCell className="font-medium">{c.name}</TableCell>
-                <TableCell className="text-sm flex items-center gap-1.5">
-                  <Phone className="h-3.5 w-3.5 text-muted-foreground" /> {c.phone || "—"}
-                </TableCell>
-                <TableCell className="text-sm">{c.doctor ?? "—"}</TableCell>
-                <TableCell className="text-center">{c.visits}</TableCell>
-                <TableCell className="text-right tabular-nums">₹{c.spent.toLocaleString("en-IN")}</TableCell>
-                <TableCell className="text-right tabular-nums">
-                  {c.balance ? <span className="text-[color:var(--warning)]">₹{c.balance}</span> : "—"}
-                </TableCell>
-                <TableCell>
-                  <Button
-                    size="icon" variant="ghost"
-                    className="h-8 w-8 text-destructive hover:text-destructive"
-                    onClick={async () => {
-                      if (!confirm(`Delete customer ${c.name}?`)) return;
-                      const res = await actions.deleteCustomer(c.id);
-                      if (res?.error) {
-                        toast.error(`Database delete error: ${res.error}`);
-                      } else {
-                        toast.success("Customer deleted");
-                      }
-                    }}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </TableCell>
-              </TableRow>
-            ))}
-            {!loading && filtered.length === 0 && (
-              <TableRow><TableCell colSpan={7} className="text-center py-10 text-muted-foreground">
-                No customers found.
-              </TableCell></TableRow>
-            )}
-          </TableBody>
-        </Table>
+            </TableHeader>
+            <TableBody>
+              {loading && (
+                <TableRow>
+                  <TableCell colSpan={7} className="text-center py-10 text-muted-foreground">
+                    <div className="flex items-center justify-center gap-2">
+                      <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                      <span>Loading customers from database...</span>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )}
+              {!loading && filtered.map((c) => (
+                <TableRow key={c.id}>
+                  <TableCell className="font-medium">{c.name}</TableCell>
+                  <TableCell className="text-sm flex items-center gap-1.5">
+                    <Phone className="h-3.5 w-3.5 text-muted-foreground" /> {c.phone || "—"}
+                  </TableCell>
+                  <TableCell className="text-sm">{c.doctor ?? "—"}</TableCell>
+                  <TableCell className="text-center">{c.visits}</TableCell>
+                  <TableCell className="text-right tabular-nums">₹{c.spent.toLocaleString("en-IN")}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {c.balance ? <span className="text-[color:var(--warning)]">₹{c.balance}</span> : "—"}
+                  </TableCell>
+                  <TableCell>
+                    <Button
+                      size="icon" variant="ghost"
+                      className="h-8 w-8 text-destructive hover:text-destructive"
+                      onClick={async () => {
+                        if (!confirm(`Delete customer ${c.name}?`)) return;
+                        const res = await actions.deleteCustomer(c.id);
+                        if (res?.error) {
+                          toast.error(`Database delete error: ${res.error}`);
+                        } else {
+                          toast.success("Customer deleted");
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+              {!loading && filtered.length === 0 && (
+                <TableRow><TableCell colSpan={7} className="text-center py-10 text-muted-foreground">
+                  No customers found.
+                </TableCell></TableRow>
+              )}
+            </TableBody>
+          </Table>
         </div>
       </Card>
 

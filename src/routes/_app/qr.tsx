@@ -8,6 +8,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { QrCode, Printer, Smartphone, Pill, Search, ShieldCheck } from "lucide-react";
 import { useStore, type Medicine } from "@/lib/store";
+import { filterSearchMedicines } from "@/lib/barcode-scanner";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
@@ -42,17 +43,11 @@ function QrPage() {
 
   const upiQrImage = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(upiUrl)}`;
 
-  // Filtered medicines for QR selection
+  // Filtered medicines for QR selection (exact Medicine ID + partial Name/Batch/MFR)
   const filteredMeds = useMemo(() => {
-    const q = medQuery.toLowerCase().trim();
+    const q = medQuery.trim();
     if (!q) return meds.slice(0, 8);
-    return meds
-      .filter((m) =>
-        [m.name, m.batch, m.company ?? "", m.code ?? "", m.id].some((v) =>
-          v.toLowerCase().includes(q)
-        )
-      )
-      .slice(0, 8);
+    return filterSearchMedicines(meds, q).slice(0, 8);
   }, [meds, medQuery]);
 
   // Selected med QR content

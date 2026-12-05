@@ -12,9 +12,16 @@ import {
   sb_logStorageMovement,
   isMedicineEligibleForAutoStorage,
   findNextAvailableStorageBox,
-  resolveSmartStorageLocation,
   allocateStorageLocationsBatch,
 } from "@/lib/storage-service";
+import {
+  type TenantMedicineType,
+  buildDefaultTenantMedicineTypes,
+  sb_fetchTenantMedicineTypes,
+  sb_createTenantMedicineType,
+  sb_updateTenantMedicineType,
+  sb_deleteTenantMedicineType,
+} from "@/lib/medicine-types-service";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { MEDICINES as SEED_MEDICINES, type Medicine } from "@/data/medicines";
 import { getActiveStoreKey, getActiveTenant } from "@/lib/tenant";
@@ -22,6 +29,7 @@ import {
   sb_fetchMedicines,
   sb_insertMedicine,
   sb_updateMedicine,
+  sb_bulkUpdateMedicines,
   sb_deleteMedicine,
   sb_bulkInsertMedicines,
   sb_generateMedicineId,
@@ -32,6 +40,8 @@ import {
   normalizeMedName,
   normaliseMedName,
   findMatchingMedicine,
+  cleanStorageBox,
+  resolveExistingMedicineStorageLocation,
 } from "@/lib/medicines-supabase";
 import { parsePackInfo } from "@/lib/medicine-units";
 import {
@@ -158,7 +168,7 @@ export type SaleItem = {
   gst: number;
   discount: number;
   total: number;
-  pack?: string;
+  pack?: number | string;
   packSize?: number;
   packQty?: number;
   looseQty?: number;
@@ -225,7 +235,7 @@ export type PurchaseItem = {
   gst: number;
   mrp?: number;
   expiry?: string;
-  pack?: string;
+  pack?: number | string;
   units?: string;
 };
 
@@ -438,6 +448,7 @@ const SEED_PURCHASES: Purchase[] = [];
 export type State = {
   storageSettings: StorageSettings;
   storageRules: StorageRule[];
+  tenantMedicineTypes: TenantMedicineType[];
   medicines: Medicine[];
   customers: Customer[];
   suppliers: Supplier[];
@@ -476,6 +487,7 @@ const DEFAULT_GST_PROFILE: GSTProfile = {
 const DEMO: State = {
   storageSettings: DEFAULT_STORAGE_SETTINGS,
   storageRules: DEFAULT_STORAGE_RULES,
+  tenantMedicineTypes: buildDefaultTenantMedicineTypes(""),
   medicines: SEED_MEDICINES,
   customers: SEED_CUSTOMERS,
   suppliers: SEED_SUPPLIERS,
@@ -499,6 +511,7 @@ const DEMO: State = {
 const EMPTY: State = {
   storageSettings: DEFAULT_STORAGE_SETTINGS,
   storageRules: DEFAULT_STORAGE_RULES,
+  tenantMedicineTypes: buildDefaultTenantMedicineTypes(""),
   medicines: [], customers: [], suppliers: [], employees: [], sales: [],
   purchases: [], salesReturns: [], purchaseReturns: [], stockAdjustments: [], printer: DEFAULT_PRINTER, audit: [], held: [],
   financeEntries: [], attendance: [], salaryPayments: [],
@@ -580,13 +593,13 @@ export function getCurrentTenantId(): string {
         return parsed.tenantId.trim();
       }
     }
-  } catch {}
+  } catch { }
   try {
     const active = getActiveTenant();
     if (active?.id && active.id !== "T001") {
       return active.id;
     }
-  } catch {}
+  } catch { }
   return "";
 }
 
@@ -620,6 +633,21 @@ export async function syncStorageSettingsFromSupabase(tenantId?: string): Promis
     console.error("[store] syncStorageSettings error:", err);
   }
   return state.storageSettings;
+}
+
+export async function syncTenantMedicineTypesFromSupabase(tenantId?: string): Promise<TenantMedicineType[]> {
+  const tid = tenantId || getCurrentTenantId();
+  if (!tid) return state.tenantMedicineTypes;
+  try {
+    const { types } = await sb_fetchTenantMedicineTypes(tid);
+    setState((s) => {
+      s.tenantMedicineTypes = types;
+    });
+    return types;
+  } catch (err) {
+    console.error("[store] syncTenantMedicineTypes error:", err);
+  }
+  return state.tenantMedicineTypes;
 }
 
 export async function syncMedicinesFromSupabase(tenantId?: string): Promise<Medicine[]> {
@@ -919,22 +947,23 @@ export function hydrate() {
   state = load();
   hydrated = true;
   emit();
-  syncMedicinesFromSupabase().catch(() => {});
-  syncStorageSettingsFromSupabase().catch(() => {});
-  syncStorageRulesFromSupabase().catch(() => {});
-  syncCustomersFromSupabase().catch(() => {});
-  syncSuppliersFromSupabase().catch(() => {});
-  syncPurchasesFromSupabase().catch(() => {});
-  syncSalesFromSupabase().catch(() => {});
-  syncFinanceEntriesFromSupabase().catch(() => {});
-  syncSalaryPaymentsFromSupabase().catch(() => {});
-  syncLoansFromSupabase().catch(() => {});
-  syncAttendanceFromSupabase().catch(() => {});
-  syncGSTProfileFromSupabase().catch(() => {});
-  syncAuditLogsFromSupabase().catch(() => {});
-  syncSalesReturnsFromSupabase().catch(() => {});
-  syncPurchaseReturnsFromSupabase().catch(() => {});
-  syncStockAdjustmentsFromSupabase().catch(() => {});
+  syncMedicinesFromSupabase().catch(() => { });
+  syncStorageSettingsFromSupabase().catch(() => { });
+  syncStorageRulesFromSupabase().catch(() => { });
+  syncTenantMedicineTypesFromSupabase().catch(() => { });
+  syncCustomersFromSupabase().catch(() => { });
+  syncSuppliersFromSupabase().catch(() => { });
+  syncPurchasesFromSupabase().catch(() => { });
+  syncSalesFromSupabase().catch(() => { });
+  syncFinanceEntriesFromSupabase().catch(() => { });
+  syncSalaryPaymentsFromSupabase().catch(() => { });
+  syncLoansFromSupabase().catch(() => { });
+  syncAttendanceFromSupabase().catch(() => { });
+  syncGSTProfileFromSupabase().catch(() => { });
+  syncAuditLogsFromSupabase().catch(() => { });
+  syncSalesReturnsFromSupabase().catch(() => { });
+  syncPurchaseReturnsFromSupabase().catch(() => { });
+  syncStockAdjustmentsFromSupabase().catch(() => { });
 }
 
 /** Re-read data after switching business (tenant). */
@@ -943,20 +972,20 @@ export function reloadStore() {
   state = load();
   hydrated = true;
   emit();
-  syncMedicinesFromSupabase().catch(() => {});
-  syncCustomersFromSupabase().catch(() => {});
-  syncSuppliersFromSupabase().catch(() => {});
-  syncPurchasesFromSupabase().catch(() => {});
-  syncSalesFromSupabase().catch(() => {});
-  syncFinanceEntriesFromSupabase().catch(() => {});
-  syncSalaryPaymentsFromSupabase().catch(() => {});
-  syncLoansFromSupabase().catch(() => {});
-  syncAttendanceFromSupabase().catch(() => {});
-  syncGSTProfileFromSupabase().catch(() => {});
-  syncAuditLogsFromSupabase().catch(() => {});
-  syncSalesReturnsFromSupabase().catch(() => {});
-  syncPurchaseReturnsFromSupabase().catch(() => {});
-  syncStockAdjustmentsFromSupabase().catch(() => {});
+  syncMedicinesFromSupabase().catch(() => { });
+  syncCustomersFromSupabase().catch(() => { });
+  syncSuppliersFromSupabase().catch(() => { });
+  syncPurchasesFromSupabase().catch(() => { });
+  syncSalesFromSupabase().catch(() => { });
+  syncFinanceEntriesFromSupabase().catch(() => { });
+  syncSalaryPaymentsFromSupabase().catch(() => { });
+  syncLoansFromSupabase().catch(() => { });
+  syncAttendanceFromSupabase().catch(() => { });
+  syncGSTProfileFromSupabase().catch(() => { });
+  syncAuditLogsFromSupabase().catch(() => { });
+  syncSalesReturnsFromSupabase().catch(() => { });
+  syncPurchaseReturnsFromSupabase().catch(() => { });
+  syncStockAdjustmentsFromSupabase().catch(() => { });
 }
 function subscribe(cb: () => void) { listeners.add(cb); return () => listeners.delete(cb); }
 
@@ -1111,6 +1140,48 @@ export const actions = {
   syncStorageSettings(tenantId?: string) {
     return syncStorageSettingsFromSupabase(tenantId);
   },
+  syncTenantMedicineTypes(tenantId?: string) {
+    return syncTenantMedicineTypesFromSupabase(tenantId);
+  },
+  async addTenantMedicineType(input: { name: string; category?: string; description?: string }): Promise<{ type: TenantMedicineType | null; error: string | null }> {
+    const tid = getCurrentTenantId();
+    const { type, error } = await sb_createTenantMedicineType(tid, input, state.tenantMedicineTypes);
+    if (type) {
+      setState((s) => {
+        s.tenantMedicineTypes = [...s.tenantMedicineTypes.filter((t) => t.id !== type.id), type];
+      });
+    }
+    return { type, error };
+  },
+  async updateTenantMedicineType(
+    id: string,
+    patch: { name?: string; category?: string; description?: string; is_active?: boolean }
+  ): Promise<{ type: TenantMedicineType | null; error: string | null }> {
+    const tid = getCurrentTenantId();
+    const { type, error } = await sb_updateTenantMedicineType(tid, id, patch, state.tenantMedicineTypes);
+    if (type) {
+      setState((s) => {
+        s.tenantMedicineTypes = s.tenantMedicineTypes.map((t) => (t.id === id ? type : t));
+      });
+    }
+    return { type, error };
+  },
+  async deleteTenantMedicineType(id: string): Promise<{ error: string | null }> {
+    const tid = getCurrentTenantId();
+    const { error } = await sb_deleteTenantMedicineType(
+      tid,
+      id,
+      state.tenantMedicineTypes,
+      state.medicines,
+      state.storageRules
+    );
+    if (!error) {
+      setState((s) => {
+        s.tenantMedicineTypes = s.tenantMedicineTypes.filter((t) => t.id !== id);
+      });
+    }
+    return { error };
+  },
   async updateStorageSettings(patch: Partial<StorageSettings>): Promise<{ error: string | null; settings?: StorageSettings }> {
     const tid = getCurrentTenantId();
     const { error, settings } = await sb_saveStorageSettings(tid, patch);
@@ -1172,7 +1243,11 @@ export const actions = {
   syncMedicines(tenantId?: string) {
     return syncMedicinesFromSupabase(tenantId);
   },
-  async addMedicine(m: Omit<Medicine, "id">, actor?: { id: string; name: string }): Promise<{ medicine: Medicine; error: string | null }> {
+  async addMedicine(
+    m: Omit<Medicine, "id">,
+    actor?: { id: string; name: string },
+    options?: { skipAutoStorage?: boolean }
+  ): Promise<{ medicine: Medicine; error: string | null }> {
     const tid = getCurrentTenantId();
     // Reuse code from an existing matching product (same normalized name, strength, composition),
     // else mint a new ACA0001 / ACE0001 / ACI0001 code from DB
@@ -1185,21 +1260,34 @@ export const actions = {
     const purchaseRate = m.new_rate !== undefined ? Number(m.new_rate) : (m.cost !== undefined ? Number(m.cost) : 0);
     const profit = Math.max(0, (Number(m.mrp) || 0) - purchaseRate);
 
-    // Smart storage assignment based on configured Rack Rules (Tablets, Syrups, Capsules, etc.)
-    let assignedRack = m.rack;
-    let assignedBox = m.box_no;
-    if (!assignedRack && (!assignedBox || assignedBox === "Branded" || assignedBox === "Generic")) {
-      const resolved = resolveSmartStorageLocation(m, state.storageRules, state.medicines, state.storageSettings);
-      if (resolved) {
-        assignedRack = resolved.rack;
-        assignedBox = resolved.box_no || "";
-      }
-    }
+    // Medicine creation & Rack assignment are decoupled:
+    //  - If an existing medicine (matched by stable code/medicineId first) already has an
+    //    active storage assignment, reuse its exact location across batches & preserve lock.
+    //  - Brand-new medicines remain Unassigned unless manual rack/box fields were explicitly entered.
+    const existingLoc = resolveExistingMedicineStorageLocation(state.medicines, {
+      medicineId: m.medicineId,
+      code,
+      name: m.name,
+      generic: m.generic,
+      company: m.company,
+    });
+    const manualRack = (m.rack || "").trim();
+    const manualBox = cleanStorageBox(m.box_no);
+    const assignedRack = existingLoc ? existingLoc.rack : manualRack;
+    const assignedBox = existingLoc ? existingLoc.box_no : manualBox;
+    const isLocked = existingLoc ? existingLoc.isLocked : Boolean(m.storageLocked);
+    const storageStatus: Medicine["storageStatus"] = isLocked
+      ? "locked"
+      : assignedRack || assignedBox
+        ? "assigned"
+        : "unassigned";
 
     const newMed: Medicine = {
       ...m,
       rack: assignedRack,
       box_no: assignedBox,
+      storageLocked: isLocked,
+      storageStatus,
       cost: purchaseRate,
       new_rate: purchaseRate,
       profit,
@@ -1215,21 +1303,115 @@ export const actions = {
     const { error } = await sb_insertMedicine(tid, newMed);
     return { medicine: newMed, error };
   },
-  async updateMedicine(id: string, patch: Partial<Medicine>, actor?: { id: string; name: string }): Promise<{ error: string | null }> {
+  async updateMedicine(
+    id: string,
+    patch: Partial<Medicine>,
+    actor?: { id: string; name: string },
+    options?: { allowLockedStorageChange?: boolean }
+  ): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
+    const current = state.medicines.find((x) => x.id === id);
+    const safePatch: Partial<Medicine> = { ...patch };
+
+    // Preserve existing valid product classification, unit, pack & metadata when incoming patch has blanks
+    if (current) {
+      if (!safePatch.type?.trim()) delete safePatch.type;
+      if (!safePatch.units?.trim()) delete safePatch.units;
+      if (safePatch.pack === undefined || safePatch.pack === null || Number(safePatch.pack) <= 0) {
+        delete safePatch.pack;
+      }
+      if (!safePatch.category?.trim()) delete safePatch.category;
+      if (!safePatch.generic?.trim()) delete safePatch.generic;
+      if (!safePatch.hsn?.trim()) delete safePatch.hsn;
+      if (!safePatch.company?.trim()) delete safePatch.company;
+      if (!safePatch.supplier?.trim()) delete safePatch.supplier;
+    }
+
+    // Protect locked storage locations from accidental edits / imports
+    if (
+      current &&
+      (current.storageLocked || current.storageStatus === "locked") &&
+      !options?.allowLockedStorageChange
+    ) {
+      delete safePatch.rack;
+      delete safePatch.box_no;
+      delete safePatch.storageLocked;
+      delete safePatch.storageStatus;
+    }
+
     setState((s) => {
       const i = s.medicines.findIndex((x) => x.id === id);
       if (i >= 0) {
-        const merged = { ...s.medicines[i], ...patch };
+        const merged = { ...s.medicines[i], ...safePatch };
         const pRate = merged.new_rate !== undefined ? Number(merged.new_rate) : (merged.cost !== undefined ? Number(merged.cost) : 0);
         merged.profit = Math.max(0, (Number(merged.mrp) || 0) - pRate);
         s.medicines[i] = merged;
       }
     });
-    audit({ actor: actorLabel(actor), action: "medicine.update", target: id, detail: JSON.stringify(patch) });
+    audit({ actor: actorLabel(actor), action: "medicine.update", target: id, detail: JSON.stringify(safePatch) });
 
-    const { error } = await sb_updateMedicine(tid, id, patch);
+    const { error } = await sb_updateMedicine(tid, id, safePatch);
     return { error };
+  },
+  async bulkUpdateMedicines(
+    updates: Array<{ id: string; patch: Partial<Medicine> }>,
+    actor?: { id: string; name: string },
+    options?: { allowLockedStorageChange?: boolean }
+  ): Promise<{ updatedCount: number; error: string | null }> {
+    const tid = getCurrentTenantId();
+    if (updates.length === 0) return { updatedCount: 0, error: null };
+
+    const safeUpdates: Array<{ id: string; patch: Partial<Medicine> }> = [];
+    setState((s) => {
+      for (const item of updates) {
+        const i = s.medicines.findIndex((x) => x.id === item.id);
+        const current = i >= 0 ? s.medicines[i] : undefined;
+        const safePatch: Partial<Medicine> = { ...item.patch };
+
+        // Preserve existing valid product classification, unit, pack & metadata when incoming patch has blanks
+        if (current) {
+          if (!safePatch.type?.trim()) delete safePatch.type;
+          if (!safePatch.units?.trim()) delete safePatch.units;
+          if (safePatch.pack === undefined || safePatch.pack === null || Number(safePatch.pack) <= 0) {
+            delete safePatch.pack;
+          }
+          if (!safePatch.category?.trim()) delete safePatch.category;
+          if (!safePatch.generic?.trim()) delete safePatch.generic;
+          if (!safePatch.hsn?.trim()) delete safePatch.hsn;
+          if (!safePatch.company?.trim()) delete safePatch.company;
+          if (!safePatch.supplier?.trim()) delete safePatch.supplier;
+        }
+
+        if (
+          current &&
+          (current.storageLocked || current.storageStatus === "locked") &&
+          !options?.allowLockedStorageChange
+        ) {
+          delete safePatch.rack;
+          delete safePatch.box_no;
+          delete safePatch.storageLocked;
+          delete safePatch.storageStatus;
+        }
+
+        safeUpdates.push({ id: item.id, patch: safePatch });
+
+        if (i >= 0) {
+          const merged = { ...s.medicines[i], ...safePatch };
+          const pRate = merged.new_rate !== undefined ? Number(merged.new_rate) : (merged.cost !== undefined ? Number(merged.cost) : 0);
+          merged.profit = Math.max(0, (Number(merged.mrp) || 0) - pRate);
+          s.medicines[i] = merged;
+        }
+      }
+    });
+
+    audit({
+      actor: actorLabel(actor),
+      action: "medicine.bulk_update",
+      target: `${safeUpdates.length} medicines`,
+      detail: `Bulk updated ${safeUpdates.length} existing medicine batch record(s)`,
+    });
+
+    return sb_bulkUpdateMedicines(tid, safeUpdates);
   },
   async deleteMedicine(id: string, actor?: { id: string; name: string }): Promise<{ error: string | null }> {
     const tid = getCurrentTenantId();
@@ -1239,7 +1421,7 @@ export const actions = {
     const { error } = await sb_deleteMedicine(tid, id);
     return { error };
   },
-      async reorganizeStorageAtoZ(): Promise<{ count: number; error: string | null }> {
+  async reorganizeStorageAtoZ(): Promise<{ count: number; error: string | null }> {
     const tid = getCurrentTenantId();
     if (state.medicines.length === 0) return { count: 0, error: null };
 
@@ -1292,7 +1474,7 @@ export const actions = {
 
     // Persist to Supabase in background
     for (const u of updates) {
-      sb_updateMedicine(tid, u.id, { rack: u.rack, box_no: u.box_no }).catch(() => {});
+      sb_updateMedicine(tid, u.id, { rack: u.rack, box_no: u.box_no }).catch(() => { });
     }
 
     return { count: updates.length, error: null };
@@ -1338,7 +1520,7 @@ export const actions = {
 
     // Persist each update to Supabase
     for (const u of updates) {
-      sb_updateMedicine(tid, u.id, { rack: u.rack, box_no: u.box_no }).catch(() => {});
+      sb_updateMedicine(tid, u.id, { rack: u.rack, box_no: u.box_no }).catch(() => { });
     }
 
     return { count: updates.length, error: null };
@@ -1371,33 +1553,40 @@ export const actions = {
 
     const createdList: Medicine[] = [];
     const nowIso = new Date().toISOString();
-    // Running inventory to sequentially allocate boxes across this batch
-    const runningInventory = [...snapshot];
-    const batchAllocations = allocateStorageLocationsBatch(list, snapshot, 6, 19);
-
+    // Bulk imports & additions MUST NOT auto-assign storage locations:
+    //  - Existing assigned medicines preserve/reuse their location across batches.
+    //  - New medicines remain Unassigned until explicitly assigned from Rack Management.
     list.forEach((m, i) => {
       const existingCode = resolveExistingCode(snapshot, m);
       const code = existingCode || codeByIndex.get(i) || resolveCode(snapshot, m);
       const purchaseRate = m.new_rate !== undefined ? Number(m.new_rate) : (m.cost !== undefined ? Number(m.cost) : 0);
       const profit = Math.max(0, (Number(m.mrp) || 0) - purchaseRate);
 
-      let assignedRack = m.rack?.trim() || "";
-      let assignedBox = m.box_no?.trim() || "";
-      if (assignedBox === "Branded" || assignedBox === "Generic") assignedBox = "";
+      const existingLoc = resolveExistingMedicineStorageLocation(snapshot, {
+        medicineId: m.medicineId,
+        code,
+        name: m.name,
+        generic: m.generic,
+        company: m.company,
+      });
 
-      // Auto-assign storage location if not manually set
-      if (!assignedRack && !assignedBox) {
-        const alloc = batchAllocations[i];
-        if (alloc) {
-          assignedRack = alloc.rack;
-          assignedBox = alloc.box_no;
-        }
-      }
+      const manualRack = m.rack?.trim() || "";
+      const manualBox = cleanStorageBox(m.box_no);
+      const assignedRack = existingLoc ? existingLoc.rack : manualRack;
+      const assignedBox = existingLoc ? existingLoc.box_no : manualBox;
+      const isLocked = existingLoc ? existingLoc.isLocked : Boolean(m.storageLocked);
+      const storageStatus: Medicine["storageStatus"] = isLocked
+        ? "locked"
+        : assignedRack || assignedBox
+          ? "assigned"
+          : "unassigned";
 
       const item: Medicine = {
         ...m,
         rack: assignedRack || undefined,
         box_no: assignedBox || undefined,
+        storageLocked: isLocked,
+        storageStatus,
         cost: purchaseRate,
         new_rate: purchaseRate,
         profit,
@@ -1406,7 +1595,6 @@ export const actions = {
         id: "M" + Date.now().toString(36) + "-" + (i + 1) + "-" + Math.random().toString(36).slice(2, 6),
       };
       createdList.push(item);
-      runningInventory.unshift(item);
     });
 
     setState((s) => {
@@ -1450,7 +1638,7 @@ export const actions = {
           const c = s.customers.find((x) => x.phone === phone);
           if (c) { c.name = input.name; if (input.doctor) c.doctor = input.doctor; }
         });
-        sb_updateCustomer(tid, existing.id, { name: input.name, doctor: input.doctor || existing.doctor }).catch(() => {});
+        sb_updateCustomer(tid, existing.id, { name: input.name, doctor: input.doctor || existing.doctor }).catch(() => { });
       }
       return state.customers.find((c) => c.phone === phone)!;
     }
@@ -1460,7 +1648,7 @@ export const actions = {
       balance: 0, createdAt: new Date().toISOString(),
     };
     setState((s) => { s.customers.unshift(created); });
-    sb_insertCustomer(tid, created).catch(() => {});
+    sb_insertCustomer(tid, created).catch(() => { });
     return created;
   },
   async addCustomer(c: Omit<Customer, "id" | "createdAt" | "balance"> & { balance?: number }): Promise<{ customer: Customer; error: string | null }> {
@@ -1543,12 +1731,18 @@ export const actions = {
   syncSuppliers(tenantId?: string) {
     return syncSuppliersFromSupabase(tenantId);
   },
-  async addSupplier(s: Omit<Supplier, "id">): Promise<{ supplier: Supplier; error: string | null }> {
+  async addSupplier(s: Omit<Supplier, "id"> & { id?: string }): Promise<{ supplier: Supplier; error: string | null }> {
     const tid = getCurrentTenantId();
-    const created: Supplier = { ...s, id: "S" + Date.now().toString().slice(-6), balance: s.balance ?? 0 };
-    setState((st) => { st.suppliers.unshift(created); });
-    audit({ actor: "system", action: "supplier.add", module: "Suppliers", target: created.name, detail: `Phone: ${created.phone || "—"} · GSTIN: ${created.gstin || "—"}` });
+    const created: Supplier = { ...s, id: s.id || "S" + Date.now().toString().slice(-6), balance: s.balance ?? 0 };
     const { error } = await sb_insertSupplier(tid, created);
+    if (!error) {
+      setState((st) => {
+        if (!st.suppliers.some((x) => x.id === created.id)) {
+          st.suppliers.unshift(created);
+        }
+      });
+      audit({ actor: "system", action: "supplier.add", module: "Suppliers", target: created.name, detail: `Phone: ${created.phone || "—"} · GSTIN: ${created.gstin || "—"}` });
+    }
     return { supplier: created, error };
   },
   async updateSupplier(id: string, patch: Partial<Supplier>): Promise<{ error: string | null }> {
@@ -1785,6 +1979,96 @@ export const actions = {
     audit({ actor: "system", action: "purchase.delete", module: "Purchases", target: id });
     const { error } = await sb_deletePurchase(tid, id);
     return { error };
+  },
+
+  /**
+   * Records or appends a Purchase Item to a single Purchase header when adding
+   * medicines from Medicine Master without double-updating inventory stock
+   * (since addOpeningStockMedicine / addMedicine already saves the batch stock once).
+   */
+  async upsertPurchaseItemFromMedicineMaster(
+    params: {
+      purchaseId?: string | null;
+      date: string;
+      supplier: string;
+      supplierId?: string;
+      invoiceNo: string;
+      item: PurchaseItem & {
+        medicineId?: string;
+        code?: string;
+        packSize?: number;
+        extraQty?: number;
+      };
+      lineTotal: number;
+    },
+    actor?: { id: string; name: string }
+  ): Promise<{ purchase: Purchase; error: string | null }> {
+    const tid = getCurrentTenantId();
+    const cleanInv = (params.invoiceNo || "").trim();
+    const cleanSup = (params.supplier || "Opening Stock").trim();
+    const cleanDate = (params.date || new Date().toISOString().slice(0, 10)).trim();
+
+    const existing =
+      (params.purchaseId
+        ? state.purchases.find((p) => p.id === params.purchaseId)
+        : undefined) ||
+      state.purchases.find(
+        (p) =>
+          (p.invoiceNo || "").trim().toLowerCase() === cleanInv.toLowerCase() &&
+          (p.supplier || "").trim().toLowerCase() === cleanSup.toLowerCase() &&
+          (p.date || "").trim() === cleanDate
+      );
+
+    if (existing) {
+      const nextItems = [...(existing.items || []), params.item];
+      const nextTotal = Math.round((Number(existing.total) || 0) + (Number(params.lineTotal) || 0));
+      const updated: Purchase = {
+        ...existing,
+        items: nextItems,
+        total: nextTotal,
+      };
+      setState((s) => {
+        const idx = s.purchases.findIndex((x) => x.id === existing.id);
+        if (idx >= 0) s.purchases[idx] = updated;
+      });
+      audit({
+        actor: actorLabel(actor),
+        action: "purchase.update",
+        module: "Purchases",
+        target: existing.invoiceNo,
+        detail: `Appended ${params.item.name} (${params.item.batch})`,
+      });
+      const { error } = await sb_updatePurchase(tid, existing.id, {
+        items: nextItems,
+        total: nextTotal,
+      });
+      return { purchase: updated, error };
+    }
+
+    const created: Purchase = {
+      id: "P" + Date.now().toString().slice(-6),
+      date: cleanDate,
+      supplier: cleanSup,
+      supplierId: params.supplierId,
+      invoiceNo: cleanInv,
+      items: [params.item],
+      total: Math.round(Number(params.lineTotal) || 0),
+      status: "RECEIVED",
+    };
+
+    setState((s) => {
+      s.purchases.unshift(created);
+    });
+    audit({
+      actor: actorLabel(actor),
+      action: "purchase.add",
+      module: "Purchases",
+      target: created.invoiceNo,
+      detail: `${created.supplier} · ₹${created.total}`,
+    });
+
+    const { error } = await sb_insertPurchase(tid, created);
+    return { purchase: created, error };
   },
 
   syncSales(tenantId?: string) {
@@ -2851,7 +3135,7 @@ export const actions = {
         cust.balance = rec.type === "issue"
           ? (cust.balance || 0) + rec.amount
           : Math.max(0, (cust.balance || 0) - rec.amount);
-        sb_updateCustomer(tid, cust.id, { balance: cust.balance }).catch(() => {});
+        sb_updateCustomer(tid, cust.id, { balance: cust.balance }).catch(() => { });
       }
     });
     audit({ actor: "system", action: rec.type === "issue" ? "loan.issue" : "loan.payment", module: "Loans", target: rec.customerName, detail: `₹${rec.amount} · ${rec.note || "Loan record"}` });
@@ -2868,7 +3152,7 @@ export const actions = {
         cust.balance = loan.type === "issue"
           ? Math.max(0, (cust.balance || 0) - loan.amount)
           : (cust.balance || 0) + loan.amount;
-        sb_updateCustomer(tid, cust.id, { balance: cust.balance }).catch(() => {});
+        sb_updateCustomer(tid, cust.id, { balance: cust.balance }).catch(() => { });
       }
     });
     audit({ actor: "system", action: "loan.delete", module: "Loans", target: id });
@@ -2932,7 +3216,21 @@ export const actions = {
   },
 
   resetTenantLocalState() {
-    state = structuredClone(EMPTY);
+    const preservedGst = state.gstProfile;
+    const preservedPrinter = state.printer;
+    const preservedStorageSettings = state.storageSettings;
+    const preservedStorageRules = state.storageRules;
+    const preservedTenantTypes = state.tenantMedicineTypes;
+    const preservedCategories = state.customCategories;
+    state = {
+      ...structuredClone(EMPTY),
+      gstProfile: preservedGst ?? DEFAULT_GST_PROFILE,
+      printer: preservedPrinter ?? DEFAULT_PRINTER,
+      storageSettings: preservedStorageSettings ?? DEFAULT_STORAGE_SETTINGS,
+      storageRules: preservedStorageRules ?? DEFAULT_STORAGE_RULES,
+      tenantMedicineTypes: preservedTenantTypes ?? buildDefaultTenantMedicineTypes(getCurrentTenantId()),
+      customCategories: preservedCategories ?? { income: [], expense: [] },
+    };
     persist();
     emit();
   },
@@ -3014,13 +3312,13 @@ export const actions = {
 
     // Re-push restored records to Supabase asynchronously
     if (payload.medicines && payload.medicines.length > 0) {
-      sb_bulkInsertMedicines(tid, payload.medicines).catch(() => {});
+      sb_bulkInsertMedicines(tid, payload.medicines).catch(() => { });
     }
     if (payload.customers && payload.customers.length > 0) {
-      sb_bulkInsertCustomers(tid, payload.customers).catch(() => {});
+      sb_bulkInsertCustomers(tid, payload.customers).catch(() => { });
     }
     if (payload.gstProfile) {
-      sb_upsertGSTProfile(tid, payload.gstProfile).catch(() => {});
+      sb_upsertGSTProfile(tid, payload.gstProfile).catch(() => { });
     }
 
     return { error: null };

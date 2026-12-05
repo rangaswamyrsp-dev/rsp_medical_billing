@@ -179,12 +179,10 @@ export function AppHeader() {
             </div>
             <div className="leading-tight">
               <div className="text-[15px] font-bold text-slate-900 tracking-tight flex items-center gap-1.5">
-                RSP MediBill
-              </div>
-              <div className="text-xs text-slate-500 font-semibold flex items-center gap-1.5 mt-0.5">
                 <Store className="h-3 w-3 text-emerald-600 shrink-0" />
                 <span className="text-slate-700">{tenant.name || user?.store || "Shiva Medical"}</span>
               </div>
+
             </div>
           </div>
         </div>

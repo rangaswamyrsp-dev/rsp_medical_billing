@@ -39,8 +39,9 @@ import { MedicineDataEntrySettingsModal } from "./MedicineDataEntrySettingsModal
 import { useStore, actions } from "@/lib/store";
 import { useTenant } from "@/lib/tenant";
 import { getUser } from "@/lib/auth";
-import { parsePackInfo } from "@/lib/medicine-units";
+import { parsePackInfo, isDosageFormKeyword } from "@/lib/medicine-units";
 import type { Medicine } from "@/data/medicines";
+import { filterSearchMedicines } from "@/lib/barcode-scanner";
 import { toast } from "sonner";
 
 /**
@@ -210,14 +211,13 @@ export function MedicineDataEntryView() {
     // Auto-populate medicine catalogue values
     setMrp(med.mrp_inr !== undefined && med.mrp_inr !== null ? String(med.mrp_inr) : "");
     setMfr(med.manufacturer || med.marketing_company || "");
-    setMedType(med.types || med.dosage_form || "Tablet");
-    setMedCategory(
-      med.ethical_generic_classification?.toLowerCase().includes("generic")
-        ? "Generic"
-        : "Branded"
-    );
-    setPackSize(med.pack_size || "10's");
-    setPackUnit(med.pack_unit || "Tabs");
+    setMedType(med.types || med.dosage_form || "");
+    const rawCat = (med.ethical_generic_classification || "").toLowerCase();
+    setMedCategory(rawCat.includes("generic") ? "Generic" : rawCat.includes("local") ? "Local" : "Branded");
+    const parsedCatPack = med.pack_size ? parsePackInfo(med.pack_size).packSize : undefined;
+    setPackSize(parsedCatPack ? String(parsedCatPack) : "");
+    const cleanCatUnit = (med.pack_unit || "").trim();
+    setPackUnit(cleanCatUnit && !isDosageFormKeyword(cleanCatUnit) ? cleanCatUnit : (med.strength || ""));
     setStrengthVal(med.strength || "");
 
     // Focus on Batch Number input after selection
@@ -237,10 +237,10 @@ export function MedicineDataEntryView() {
     setExtraQty("0");
     setHsnCode("");
     setMfr("");
-    setMedType("Tablet");
+    setMedType("");
     setMedCategory("Branded");
-    setPackSize("10's");
-    setPackUnit("Tabs");
+    setPackSize("");
+    setPackUnit("");
     setStrengthVal("");
   };
 
@@ -282,19 +282,13 @@ export function MedicineDataEntryView() {
     return list;
   }, [sessionAdded, storeMedicines]);
 
-  // Filtered List
+  // Filtered List (shared exact Medicine ID + partial Name / Batch / Generic search)
   const filteredList = useMemo(() => {
-    return displayMedicinesList.filter((m) => {
-      if (tableSearch.trim()) {
-        const q = tableSearch.trim().toLowerCase();
-        const matchesName = m.name.toLowerCase().includes(q);
-        const matchesCode = (m.code || "").toLowerCase().includes(q);
-        const matchesBatch = (m.batch || "").toLowerCase().includes(q);
-        const matchesGeneric = (m.generic || "").toLowerCase().includes(q);
-        if (!matchesName && !matchesCode && !matchesBatch && !matchesGeneric) {
-          return false;
-        }
-      }
+    const baseList = tableSearch.trim()
+      ? filterSearchMedicines(displayMedicinesList, tableSearch)
+      : displayMedicinesList;
+
+    return baseList.filter((m) => {
       if (filterMfr !== "all") {
         if ((m.company || "").toLowerCase() !== filterMfr.toLowerCase()) {
           return false;
@@ -311,8 +305,8 @@ export function MedicineDataEntryView() {
         const [year, month] = expiryStr.includes("-")
           ? expiryStr.split("-").map(Number)
           : expiryStr.includes("/")
-          ? [Number("20" + expiryStr.split("/")[1]), Number(expiryStr.split("/")[0])]
-          : [0, 0];
+            ? [Number("20" + expiryStr.split("/")[1]), Number(expiryStr.split("/")[0])]
+            : [0, 0];
 
         if (year && month) {
           const expDate = new Date(year, month - 1, 1);
@@ -447,10 +441,12 @@ export function MedicineDataEntryView() {
           name: selectedMedicine.brand_name,
           manufacturer: mfr || selectedMedicine.manufacturer || selectedMedicine.marketing_company || "",
           drug_composition: selectedMedicine.drug_composition || "",
-          type: medType || selectedMedicine.types || "Tablet",
+          type: (medType || selectedMedicine.types || "").trim(),
           category: medCategory,
           hsn: hsnCode || undefined,
-          pack: packSize || selectedMedicine.pack_size || "10's",
+          pack: packSize ? (parseInt(packSize.replace(/[^0-9]/g, ""), 10) || undefined) : undefined,
+          pack_unit: packUnit.trim() || undefined,
+          strength: strengthVal.trim() || selectedMedicine.strength || undefined,
           batch: effectiveBatch,
           expiry: effectiveExpiry,
           cost: pRate,
@@ -633,7 +629,7 @@ export function MedicineDataEntryView() {
       name: m.name,
       manufacturer: m.company,
       drug_composition: m.generic,
-      type: m.type || m.units || "Tablet",
+      type: m.type || "",
       hsn: m.hsn,
       pack: m.pack,
       batch: m.batch,
@@ -643,7 +639,7 @@ export function MedicineDataEntryView() {
       gst: Number(m.gst) || 5,
       stock: Number(m.stock) || 0,
       extra_qty: (m as any).extra_qty ? Number((m as any).extra_qty) : 0,
-      pack_unit: m.units || m.pack || "",
+      pack_unit: m.units || "",
     }));
 
     exportOpeningStockToExcel(rows, "RSP_MediBill_Opening_Stock.xlsx");
@@ -748,9 +744,8 @@ export function MedicineDataEntryView() {
                   <div
                     key={item.medicine_id}
                     onClick={() => handleSelectMedicine(item)}
-                    className={`p-3 cursor-pointer transition-colors flex items-start justify-between gap-3 ${
-                      isSelected ? "bg-blue-50/90 text-blue-900" : "hover:bg-slate-50"
-                    }`}
+                    className={`p-3 cursor-pointer transition-colors flex items-start justify-between gap-3 ${isSelected ? "bg-blue-50/90 text-blue-900" : "hover:bg-slate-50"
+                      }`}
                   >
                     <div className="min-w-0 flex-1">
                       {/* Medicine Name (Highlighted) & Badges */}
@@ -773,11 +768,10 @@ export function MedicineDataEntryView() {
 
                         {item.ethical_generic_classification && (
                           <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
-                              item.ethical_generic_classification.toLowerCase().includes("generic")
-                                ? "bg-amber-100 text-amber-800"
-                                : "bg-emerald-100 text-emerald-800"
-                            }`}
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${item.ethical_generic_classification.toLowerCase().includes("generic")
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-emerald-100 text-emerald-800"
+                              }`}
                           >
                             {item.ethical_generic_classification}
                           </span>
@@ -840,11 +834,10 @@ export function MedicineDataEntryView() {
                     </Badge>
                     {selectedMedicine.ethical_generic_classification && (
                       <Badge
-                        className={`text-[10px] font-semibold shrink-0 ${
-                          selectedMedicine.ethical_generic_classification.toLowerCase().includes("generic")
-                            ? "bg-amber-100 text-amber-800 hover:bg-amber-100"
-                            : "bg-emerald-100 text-emerald-800 hover:bg-emerald-100"
-                        }`}
+                        className={`text-[10px] font-semibold shrink-0 ${selectedMedicine.ethical_generic_classification.toLowerCase().includes("generic")
+                          ? "bg-amber-100 text-amber-800 hover:bg-amber-100"
+                          : "bg-emerald-100 text-emerald-800 hover:bg-emerald-100"
+                          }`}
                       >
                         {selectedMedicine.ethical_generic_classification}
                       </Badge>
@@ -882,19 +875,19 @@ export function MedicineDataEntryView() {
                   <div className="bg-white/80 border border-slate-200 rounded p-1.5">
                     <span className="text-[10px] uppercase font-semibold text-slate-400 block">Type</span>
                     <span className="font-medium text-slate-800 truncate block">
-                      {selectedMedicine.types || selectedMedicine.dosage_form || "Tablet"}
+                      {selectedMedicine.types || selectedMedicine.dosage_form || "—"}
                     </span>
                   </div>
                   <div className="bg-white/80 border border-slate-200 rounded p-1.5">
                     <span className="text-[10px] uppercase font-semibold text-slate-400 block">Pack</span>
                     <span className="font-medium text-slate-800 truncate block">
-                      {selectedMedicine.pack_size || "10's"}
+                      {selectedMedicine.pack_size || "—"}
                     </span>
                   </div>
                   <div className="bg-white/80 border border-slate-200 rounded p-1.5">
-                    <span className="text-[10px] uppercase font-semibold text-slate-400 block">Pack Unit</span>
+                    <span className="text-[10px] uppercase font-semibold text-slate-400 block">Unit</span>
                     <span className="font-medium text-slate-800 truncate block">
-                      {selectedMedicine.pack_unit || "Tabs"}
+                      {(selectedMedicine.pack_unit && !isDosageFormKeyword(selectedMedicine.pack_unit) ? selectedMedicine.pack_unit : selectedMedicine.strength) || "—"}
                     </span>
                   </div>
                   <div className="bg-white/80 border border-slate-200 rounded p-1.5">
@@ -1091,12 +1084,16 @@ export function MedicineDataEntryView() {
               {/* Packaging (Pack) */}
               {canEditPack && (
                 <div>
-                  <Label className="text-xs font-semibold text-slate-700">Packaging (Pack)</Label>
+                  <Label className="text-xs font-semibold text-slate-700">Pack</Label>
                   <Input
+                    type="number"
+                    min="1"
+                    step="1"
+                    inputMode="numeric"
                     value={packSize}
-                    onChange={(e) => setPackSize(e.target.value)}
-                    placeholder="10's"
-                    className="mt-1 h-9 text-xs border-slate-300"
+                    onChange={(e) => setPackSize(e.target.value.replace(/[^0-9]/g, ""))}
+                    placeholder="1, 10, 20, 100"
+                    className="mt-1 h-9 text-xs font-mono border-slate-300"
                   />
                 </div>
               )}
@@ -1121,7 +1118,7 @@ export function MedicineDataEntryView() {
                   <Input
                     value={medType}
                     onChange={(e) => setMedType(e.target.value)}
-                    placeholder="Tablet"
+                    placeholder="Tablet / Syrup / Gel / General Products"
                     className="mt-1 h-9 text-xs border-slate-300"
                   />
                 </div>
@@ -1329,9 +1326,8 @@ export function MedicineDataEntryView() {
                   return (
                     <tr
                       key={row.id}
-                      className={`hover:bg-slate-50/80 transition-colors ${
-                        isNewInSession ? "bg-emerald-50/20" : ""
-                      }`}
+                      className={`hover:bg-slate-50/80 transition-colors ${isNewInSession ? "bg-emerald-50/20" : ""
+                        }`}
                     >
                       {/* 1. Medicine Name */}
                       <td className="p-2.5 font-bold text-slate-900 whitespace-nowrap">
@@ -1357,7 +1353,7 @@ export function MedicineDataEntryView() {
 
                       {/* 4. Type */}
                       <td className="p-2.5 text-slate-700 whitespace-nowrap">
-                        {row.type || "Tablet"}
+                        {row.type || "—"}
                       </td>
 
                       {/* 5. HSN */}
@@ -1407,7 +1403,7 @@ export function MedicineDataEntryView() {
 
                       {/* 14. Unit (Pack Unit) */}
                       <td className="p-2.5 text-slate-600 whitespace-nowrap">
-                        {row.units || row.pack || "Tabs"}
+                        {row.units || "—"}
                       </td>
 
                       {/* 15. Actions */}

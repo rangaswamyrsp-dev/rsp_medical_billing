@@ -83,8 +83,8 @@ Return ONLY valid JSON matching this exact structure:
           "type": "Form (e.g. Tablet, Syrup, Capsule, Injection)",
           "hsn_code": "4/6/8-digit HSN code or null if absent",
           "hsn": "4/6/8-digit HSN code or null if absent",
-          "pack_size": "Packaging (e.g. 10x10, 60ML, 10s)",
-          "pack": "Packaging (e.g. 10x10, 60ML, 10s)",
+          "pack_size": "Numeric pack count only (e.g. 1, 10, 20, 100)",
+          "pack": "Numeric pack count only (e.g. 1, 10, 20, 100)",
           "batch_number": "Batch or Lot number",
           "batch": "Batch or Lot number",
           "expiry_date": "YYYY-MM format",
@@ -94,7 +94,7 @@ Return ONLY valid JSON matching this exact structure:
           "gst_percentage": 5,
           "gst": 5,
           "quantity": 10,
-          "unit": "Strip or Tablet or Bottle",
+          "unit": "Product unit/strength/size (e.g. 15g, 500mg, 100ml, Tablet, Piece)",
           "barcode": "",
           "confidence": 95,
           "notes": ""
@@ -570,7 +570,11 @@ serve(async (req: Request) => {
               const expDate = String(it.expiry_date || it.expiry || "").trim();
               const rawHsn = it.hsn_code || it.hsn;
               const hsnCode = rawHsn ? String(rawHsn).replace(/[^0-9]/g, "") : null;
-              const packSize = String(it.pack_size || it.pack || "10's").trim();
+              const rawPackInput = String(it.pack_size || it.pack || "").trim();
+              const numericPackMatch = rawPackInput.match(/^(\d+)\s*[xX*]\s*(\d+)/);
+              const extractedPack = numericPackMatch
+                ? String(parseInt(numericPackMatch[1], 10) * parseInt(numericPackMatch[2], 10))
+                : rawPackInput.match(/^(\d+)\s*(?:'s|s|tab|tabs|tablet|tablets|cap|caps|capsule|capsules)?$/i)?.[1] || "";
               const rawMrp = it.mrp !== null && it.mrp !== undefined && !isNaN(Number(it.mrp)) ? Number(it.mrp) : null;
               const rawCost =
                 it.purchase_price !== null && it.purchase_price !== undefined && !isNaN(Number(it.purchase_price))
@@ -596,11 +600,11 @@ serve(async (req: Request) => {
                 manufacturer: mfr,
                 composition: comp,
                 drug_name: comp,
-                type: String(it.type || "Tablet").trim(),
+                type: String(it.type || "").trim(),
                 hsn: hsnCode,
                 hsn_code: hsnCode,
-                pack: packSize,
-                pack_size: packSize,
+                pack: extractedPack,
+                pack_size: extractedPack,
                 batch: batchNo,
                 batch_number: batchNo,
                 expiry: expDate,
@@ -612,7 +616,7 @@ serve(async (req: Request) => {
                 gst_percentage: rawGst,
                 quantity: rawQty,
                 stock: rawQty,
-                unit: String(it.unit || it.type || "Tablet").trim(),
+                unit: String(it.unit || "").trim(),
                 barcode: String(it.barcode || "").trim(),
                 confidence: typeof it.confidence === "number" ? it.confidence : 95,
                 notes: String(it.notes || "").trim(),

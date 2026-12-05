@@ -1,18 +1,22 @@
 export type Medicine = {
   id: string;
-  /** Product code shared across every batch of the same product (name + company). */
+  /** Product code shared across every batch of the same product (e.g. ACA0002). */
   code?: string;
+  /** Optional DB medicine_id from Migration 029 if populated. */
+  medicineId?: string;
   name: string;
   generic?: string;
   company?: string;
   supplier?: string;
   supplierId?: string;
   hsn?: string;
-  pack?: string;
+  /** Numeric pack quantity only (e.g. 1, 10, 20, 100). Never stores descriptive text. */
+  pack?: number;
   batch: string;
   mrp: number;
   gst: number;
   stock: number;
+  /** Product Unit / strength / size description (e.g. 15g, 500mg, 100ml, Tablet, Piece). */
   units?: string;
   old_rate?: number;
   new_rate?: number;
@@ -22,12 +26,20 @@ export type Medicine = {
   expiry: string;
   box_no?: string;
   rack?: string;
+  /** Whether this medicine's storage location is permanently locked */
+  storageLocked?: boolean;
+  /** Storage lifecycle state: 'unassigned' | 'assigned' | 'locked' */
+  storageStatus?: "unassigned" | "assigned" | "locked";
   min_stock?: number;
   schedule_h?: boolean;
-  /** Medicine Type e.g. Tablet, Syrup, Capsule, Injection, Ointment */
+  /** Medicine Type e.g. Tablet, Syrup, Capsule, Drops, Cream, Powder, General Products */
   type?: string;
-  /** Category e.g. Antibiotic, Analgesic, Antacid, Vitamins */
+  /** Category: Branded, Generic, or Local */
   category?: string;
+  /** Optional invoice number recorded with batch/opening stock entry */
+  invoiceNo?: string;
+  /** Optional extra loose units recorded during opening entry */
+  extraQty?: number;
   /** Date and time when medicine was added */
   created_at?: string;
 };

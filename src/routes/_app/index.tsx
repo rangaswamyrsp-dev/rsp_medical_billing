@@ -23,7 +23,13 @@ import { toast } from "sonner";
 import type { Medicine } from "@/data/medicines";
 import { cn } from "@/lib/utils";
 import { actions, useStore, useHydrated, type Sale } from "@/lib/store";
-import { normalizeMedName, sb_searchMedicines } from "@/lib/medicines-supabase";
+import { normalizeMedName, sb_searchMedicines, sb_lookupMedicinesByCode } from "@/lib/medicines-supabase";
+import {
+  ScannerBurstTracker,
+  validateScannedBarcode,
+  filterSearchMedicines,
+  resolveBatchScanDecision,
+} from "@/lib/barcode-scanner";
 import { printReceipt } from "@/lib/print";
 import { BarcodeScanner } from "@/components/app/BarcodeScanner";
 import { getUser } from "@/lib/auth";
@@ -158,7 +164,7 @@ function normalizeComposition(comp?: string | null): string {
 function getDosageCategory(medicine: Medicine): string {
   const type = (medicine.type || medicine.units || "").toLowerCase();
   const name = (medicine.name || "").toLowerCase();
-  const pack = (medicine.pack || "").toLowerCase();
+  const pack = String(medicine.pack ?? "").toLowerCase();
   const combined = `${type} ${name} ${pack}`;
 
   if (combined.includes("syrup") || combined.includes("suspension") || combined.includes("liquid") || combined.includes("solution") || combined.includes("drops") || combined.includes("mouthwash")) {
@@ -579,16 +585,52 @@ function BillingPage() {
   const [noteOpen, setNoteOpen] = useState(false);
   const [qtyInputs, setQtyInputs] = useState<Record<string, string>>({});
   const [batchSelectMatches, setBatchSelectMatches] = useState<Medicine[] | null>(null);
+  const [isScanningBarcode, setIsScanningBarcode] = useState(false);
 
   // Keyboard navigation & debouncing refs
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const lastAddTimestamp = useRef<number>(0);
+  const scanBurstRef = useRef(new ScannerBurstTracker());
+  const hasArrowNavigatedRef = useRef(false);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const isScanningRef = useRef(false);
+  const onScanRef = useRef<(code: string) => void>(() => {});
 
   useEffect(() => {
     setInv(invoiceNo());
     actions.syncSales();
     actions.syncMedicines();
+  }, []);
+
+  // Consume any medicine forwarded from the global barcode scan dialog
+  useEffect(() => {
+    try {
+      const pendingId = sessionStorage.getItem("rsp_pending_bill_medicine_id");
+      if (!pendingId) return;
+      const found = medicines.find((m) => m.id === pendingId);
+      if (found) {
+        sessionStorage.removeItem("rsp_pending_bill_medicine_id");
+        addItem(found, { fromScan: true });
+      }
+    } catch {}
+  }, [medicines]);
+
+  // Listen for global keyboard-wedge barcode scans routed to Billing:
+  // Populate the existing Billing Search Bar with the scanned Medicine ID and process automatically.
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const code = (ev as CustomEvent<{ code?: string }>).detail?.code;
+      if (code) {
+        setQuery(code);
+        setIsSearchOpen(false);
+        searchInputRef.current?.focus();
+        onScanRef.current(code);
+      }
+    };
+    window.addEventListener("rsp:billing-barcode-scan", handler);
+    return () => window.removeEventListener("rsp:billing-barcode-scan", handler);
   }, []);
 
   // Autofocus search on initial mount
@@ -643,70 +685,8 @@ function BillingPage() {
       return { exactMatches: [], alternativeBrands: [] };
     }
 
-    const q = raw.toLowerCase();
-    const tokens = q.split(/\s+/).filter(Boolean);
-    const normQ = normalizeMedName(raw);
-
-    // 1. Instant multi-token search across Name, Brand, Composition, Batch, Barcode, Code, Rack, Box
-    const matchingMedicines = medicines.filter((m) => {
-      const name = (m.name || "").toLowerCase();
-      const comp = (m.generic || "").toLowerCase();
-      const brand = (m.company || "").toLowerCase();
-      const batch = (m.batch || "").toLowerCase();
-      const id = (m.id || "").toLowerCase();
-      const code = (m.code || "").toLowerCase();
-      const rack = (m.rack || "").toLowerCase();
-      const box = (m.box_no || "").toLowerCase();
-
-      // Direct exact matches
-      if (id === q || code === q || batch === q) return true;
-
-      // Normalized name contains normalized query
-      if (normQ.length > 0 && normalizeMedName(m.name).includes(normQ)) return true;
-
-      // Multi-word token match: every token must match somewhere
-      return tokens.every(
-        (t) =>
-          name.includes(t) ||
-          comp.includes(t) ||
-          brand.includes(t) ||
-          batch.includes(t) ||
-          code.includes(t) ||
-          rack.includes(t) ||
-          box.includes(t)
-      );
-    });
-
-    // Prioritize results: exact code/barcode -> name starts with -> name includes -> stock availability
-    matchingMedicines.sort((a, b) => {
-      const aName = (a.name || "").toLowerCase();
-      const bName = (b.name || "").toLowerCase();
-      const aId = (a.id || "").toLowerCase();
-      const bId = (b.id || "").toLowerCase();
-      const aCode = (a.code || "").toLowerCase();
-      const bCode = (b.code || "").toLowerCase();
-
-      if (aId === q || aCode === q) return -1;
-      if (bId === q || bCode === q) return 1;
-
-      const aStarts = aName.startsWith(q);
-      const bStarts = bName.startsWith(q);
-      if (aStarts && !bStarts) return -1;
-      if (!aStarts && bStarts) return 1;
-
-      const aHas = aName.includes(q);
-      const bHas = bName.includes(q);
-      if (aHas && !bHas) return -1;
-      if (!aHas && bHas) return 1;
-
-      // In-stock medicines prioritized over out-of-stock
-      if (a.stock > 0 && b.stock <= 0) return -1;
-      if (b.stock > 0 && a.stock <= 0) return 1;
-
-      return aName.localeCompare(bName);
-    });
-
-    const exacts = matchingMedicines.slice(0, 15);
+    // 1. Smart search: exact match for Medicine ID (`code` / `id`), partial match for Name / Brand / Composition / Batch / Location
+    const exacts = filterSearchMedicines(medicines, raw).slice(0, 15);
 
     // 2. Alternative Brands: Find eligible medicines with the exact same verified composition & strength
     const verifiedCompositions = new Set<string>();
@@ -767,32 +747,58 @@ function BillingPage() {
     }
   }, [selectedIndex, isSearchOpen, allNavigableItems.length]);
 
-  const addItem = (m: Medicine) => {
+  const addItem = (m: Medicine, opts?: { fromScan?: boolean }) => {
     // Expiry check
     if (isMedicineExpired(m.expiry)) {
       toast.error(`Cannot add ${m.name} (Batch: ${m.batch}) — expired in ${formatExpiryDisplay(m.expiry)}!`);
       return;
     }
 
-    // Out of stock warning
-    if (m.stock <= 0) {
+    const availableStock = Math.max(0, Number(m.stock) || 0);
+    const existingItem = itemsRef.current.find((i) => i.id === m.id);
+
+    // Enforce stock validation on barcode scanning
+    if (opts?.fromScan) {
+      if (availableStock <= 0) {
+        toast.error(`No available stock for ${m.name} (Batch: ${m.batch})`);
+        return;
+      }
+      if (existingItem && (existingItem.qty || 1) + 1 > availableStock) {
+        toast.warning(
+          `Insufficient stock for ${m.name} (Batch: ${m.batch}). Available: ${availableStock}, In Cart: ${existingItem.qty}`
+        );
+        return;
+      }
+    } else if (availableStock <= 0) {
       toast.warning(`${m.name} is currently out of stock (0 units).`);
     }
 
     const info = parsePackInfo(m);
     const unitMrp = calculateUnitMrp(m.mrp, info.packSize);
+    const nextScannedQty = existingItem ? (existingItem.qty || 1) + 1 : 1;
 
     setItems((prev) => {
       const found = prev.find((i) => i.id === m.id);
       if (found) {
-        // Increment base units by 1
+        // Increment base units by 1 and sync fresh metadata (MRP, stock, GST, pack)
         const nextQty = (found.qty || 1) + 1;
-        const pSize = found.packSize ?? info.packSize;
+        const pSize = info.packSize || found.packSize || 1;
         const pQty = Math.floor(nextQty / pSize);
         const lQty = nextQty % pSize;
         return prev.map((i) =>
           i.id === m.id
-            ? { ...i, qty: nextQty, packQty: pQty, looseQty: lQty }
+            ? {
+                ...i,
+                ...m,
+                qty: nextQty,
+                packQty: pQty,
+                looseQty: lQty,
+                packSize: pSize,
+                isConvertible: info.isConvertible,
+                unitMrp,
+                packLabel: info.packLabel,
+                unitLabel: info.unitLabel,
+              }
             : i
         );
       }
@@ -819,50 +825,86 @@ function BillingPage() {
 
     setQuery("");
     setIsSearchOpen(false);
+    scanBurstRef.current.reset();
+    hasArrowNavigatedRef.current = false;
     setQtyInputs((prev) => {
       const next = { ...prev };
       delete next[m.id];
       return next;
     });
-    toast.success(`Added ${m.name}`);
 
-    // Immediately focus the quantity input so cashier can check stock and set billing quantity
-    setTimeout(() => {
-      const qtyInput = document.getElementById(`qty-input-${m.id}`) as HTMLInputElement | null;
-      if (qtyInput) {
-        qtyInput.focus();
-        qtyInput.select();
-      }
-    }, 50);
+    if (opts?.fromScan) {
+      toast.success(
+        existingItem
+          ? `Scanned: ${m.name} (${m.code || m.batch}) · Qty: ${nextScannedQty}`
+          : `Scanned: Added ${m.name} (Batch: ${m.batch}, Qty: 1)`
+      );
+      // Keep focus in the scan/search input so consecutive scans do not type into Qty
+      setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 20);
+    } else {
+      toast.success(`Added ${m.name}`);
+      // Immediately focus the quantity input so cashier can check stock and set billing quantity
+      setTimeout(() => {
+        const qtyInput = document.getElementById(`qty-input-${m.id}`) as HTMLInputElement | null;
+        if (qtyInput) {
+          qtyInput.focus();
+          qtyInput.select();
+        }
+      }, 50);
+    }
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!isSearchOpen || allNavigableItems.length === 0) {
-      if (e.key === "Enter" && query.trim()) {
-        e.preventDefault();
-        onScan(query.trim());
-      }
-      return;
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      scanBurstRef.current.recordKey(e.key);
+      hasArrowNavigatedRef.current = false;
     }
 
     if (e.key === "ArrowDown") {
+      if (!isSearchOpen || allNavigableItems.length === 0) return;
       e.preventDefault();
+      hasArrowNavigatedRef.current = true;
       setSelectedIndex((prev) => (prev + 1) % allNavigableItems.length);
       return;
     }
 
     if (e.key === "ArrowUp") {
+      if (!isSearchOpen || allNavigableItems.length === 0) return;
       e.preventDefault();
+      hasArrowNavigatedRef.current = true;
       setSelectedIndex((prev) => (prev - 1 + allNavigableItems.length) % allNavigableItems.length);
       return;
     }
 
     if (e.key === "Enter") {
       e.preventDefault();
-      // Guard against double-Enter spam
       const now = Date.now();
-      if (now - lastAddTimestamp.current < 250) return;
+      if (now - lastAddTimestamp.current < 150) return;
       lastAddTimestamp.current = now;
+
+      const trimmed = query.trim();
+      const isScannerBurst = scanBurstRef.current.isRecentScannerBurst(now);
+      const exactCodeInResults =
+        trimmed.length >= 2 &&
+        exactMatches.length > 0 &&
+        exactMatches.every(
+          (m) => (m.code || "").toUpperCase() === trimmed.toUpperCase() || m.id === trimmed
+        );
+
+      if (
+        isScannerBurst ||
+        !isSearchOpen ||
+        allNavigableItems.length === 0 ||
+        (!hasArrowNavigatedRef.current && exactCodeInResults)
+      ) {
+        scanBurstRef.current.reset();
+        if (trimmed) {
+          onScan(trimmed);
+        }
+        return;
+      }
 
       const target = allNavigableItems[selectedIndex];
       if (target) {
@@ -874,36 +916,37 @@ function BillingPage() {
     if (e.key === "Escape") {
       e.preventDefault();
       setIsSearchOpen(false);
+      hasArrowNavigatedRef.current = false;
       return;
     }
   };
 
-  const onScan = (scannedCode: string) => {
+  const onScan = async (scannedCode: string) => {
     const raw = scannedCode.trim();
     if (!raw) return;
 
+    // Prevent concurrent duplicate scan events while an exact lookup is in flight
+    if (isScanningRef.current) return;
+
+    // Preserve legacy camera-QR batch lookup payload support if encountered
     let batchParam: string | null = null;
     let medParam: string | null = null;
-    let shopParam: string | null = null;
-
-    // Check if scanned value is a secure QR payload URL (e.g. /medicine-lookup?shop=T001&med=PAR0001&batch=B123)
     try {
       if (raw.includes("medicine-lookup") || (raw.includes("batch=") && raw.includes("med="))) {
         const dummyBase = "http://localhost";
-        const urlObj = raw.startsWith("http") ? new URL(raw) : new URL(dummyBase + (raw.startsWith("/") ? "" : "/") + raw);
+        const urlObj = raw.startsWith("http")
+          ? new URL(raw)
+          : new URL(dummyBase + (raw.startsWith("/") ? "" : "/") + raw);
         batchParam = urlObj.searchParams.get("batch");
         medParam = urlObj.searchParams.get("med");
-        shopParam = urlObj.searchParams.get("shop");
       }
-    } catch { }
+    } catch {}
 
     if (batchParam) {
-      // Exact Batch Resolution
       const normBatch = batchParam.trim().toLowerCase();
       const normMed = medParam ? medParam.trim().toLowerCase() : null;
-
       const exactBatch = medicines.find((m) => {
-        const bMatch = m.batch.trim().toLowerCase() === normBatch;
+        const bMatch = (m.batch || "").trim().toLowerCase() === normBatch;
         if (!bMatch) return false;
         if (!normMed) return true;
         return (
@@ -912,62 +955,95 @@ function BillingPage() {
           normalizeMedName(m.name) === normalizeMedName(normMed)
         );
       });
-
       if (exactBatch) {
-        if (isMedicineExpired(exactBatch.expiry)) {
-          toast.error(`Cannot add ${exactBatch.name} (Batch: ${exactBatch.batch}) — expired in ${formatExpiryDisplay(exactBatch.expiry)}!`);
-          return;
-        }
-        addItem(exactBatch);
-        toast.success(`Scanned QR: Added ${exactBatch.name} (Batch: ${exactBatch.batch})`);
-        toast.info("Please enter required quantity");
-        return;
+        addItem(exactBatch, { fromScan: true });
       } else {
-        toast.error(`Batch not found: "${batchParam}". This exact batch does not exist in inventory.`);
-        return;
+        toast.error(`Medicine Not Found (Batch: ${batchParam})`);
       }
+      return;
     }
 
-    // Standard barcode (Code 128) or direct code/batch match
-    const rawLower = raw.toLowerCase();
-    const matches = medicines.filter(
-      (m) =>
-        m.id.toLowerCase() === rawLower ||
-        (m.code && m.code.toLowerCase() === rawLower) ||
-        m.batch.toLowerCase() === rawLower ||
-        (m.hsn && m.hsn.toLowerCase() === rawLower)
-    );
+    const validation = validateScannedBarcode(raw);
+    if (!validation.valid) {
+      setQuery("");
+      setIsSearchOpen(false);
+      toast.error(validation.reason);
+      return;
+    }
 
-    if (matches.length === 1) {
-      const found = matches[0];
-      if (isMedicineExpired(found.expiry)) {
-        toast.error(`Cannot add ${found.name} (Batch: ${found.batch}) — expired in ${formatExpiryDisplay(found.expiry)}!`);
+    const activeTenantId = tenant?.id || getUser()?.tenantId || "";
+    isScanningRef.current = true;
+    setIsScanningBarcode(true);
+    setQuery(validation.code);
+    setIsSearchOpen(false);
+
+    try {
+      const lookup = await sb_lookupMedicinesByCode(activeTenantId, validation.code);
+
+      if (lookup.status === "invalid_barcode") {
+        toast.error(`Invalid barcode: ${validation.code}`);
         return;
       }
-      addItem(found);
-      toast.success(`Scanned: Added ${found.name}`);
-      toast.info("Please enter required quantity");
-    } else if (matches.length > 1) {
-      // Check if one matches batch code exactly
-      const exactBatch = matches.find((m) => m.batch.toLowerCase() === rawLower);
-      if (exactBatch) {
-        if (isMedicineExpired(exactBatch.expiry)) {
-          toast.error(`Cannot add ${exactBatch.name} (Batch: ${exactBatch.batch}) — expired in ${formatExpiryDisplay(exactBatch.expiry)}!`);
-          return;
-        }
-        addItem(exactBatch);
-        toast.success(`Scanned: Added ${exactBatch.name} (Batch: ${exactBatch.batch})`);
-        toast.info("Please enter required quantity");
-      } else {
-        // Multiple batches found! Open batch selection modal
-        setBatchSelectMatches(matches);
+      if (lookup.status === "unauthorized") {
+        toast.error(lookup.error || "Unauthorized tenant access.");
+        return;
       }
-    } else {
-      setQuery(raw);
-      setIsSearchOpen(true);
-      toast(`Scanned: ${raw} — searching inventory`);
+      if (lookup.status === "db_error") {
+        toast.error(`Database connection failed: ${lookup.error || "Unable to fetch medicine"}`);
+        return;
+      }
+      if (lookup.status === "not_found" || lookup.medicines.length === 0) {
+        toast.error(`Medicine Not Found (${validation.code})`);
+        return;
+      }
+
+      // Sync latest Supabase rows into store without merging distinct batches
+      actions.mergeMedicines(lookup.medicines);
+
+      const decision = resolveBatchScanDecision(
+        lookup.medicines,
+        itemsRef.current,
+        isMedicineExpired,
+      );
+
+      if (decision.action === "out_of_stock") {
+        toast.error(`No available stock for ${decision.medicine.name} (${validation.code})`);
+        return;
+      }
+      if (decision.action === "all_expired") {
+        toast.error(
+          `Cannot add ${decision.medicine.name} — batch ${decision.medicine.batch || "No Batch"} expired in ${formatExpiryDisplay(decision.medicine.expiry)}!`
+        );
+        return;
+      }
+      if (decision.action === "not_found") {
+        toast.error(`Medicine Not Found (${validation.code})`);
+        return;
+      }
+      if (decision.action === "auto_add") {
+        addItem(decision.medicine, { fromScan: true });
+        return;
+      }
+      if (decision.action === "stock_limit") {
+        toast.warning(
+          `Insufficient stock for ${decision.medicine.name} (Batch: ${decision.medicine.batch || "No Batch"}). Available: ${decision.available}, In Cart: ${decision.inCartQty}`
+        );
+        if (decision.alternatives.length > 0) {
+          setBatchSelectMatches(decision.alternatives);
+        }
+        return;
+      }
+
+      // Multiple eligible available batches (excluding expired & zero-stock): show selection list
+      setBatchSelectMatches(decision.availableBatches);
+    } finally {
+      isScanningRef.current = false;
+      setIsScanningBarcode(false);
+      setQuery("");
+      setIsSearchOpen(false);
     }
   };
+  onScanRef.current = onScan;
 
   const updateItemQty = (id: string, newQty: number) => {
     setItems((prev) =>
@@ -1458,9 +1534,11 @@ function BillingPage() {
           </DialogHeader>
 
           <div className="flex-1 overflow-y-auto space-y-2 py-2 pr-1">
-            {batchSelectMatches?.map((batchMed) => {
+            {batchSelectMatches?.map((batchMed, bIdx) => {
               const expired = isMedicineExpired(batchMed.expiry);
               const expSoon = isMedicineExpiringSoon(batchMed.expiry);
+              const outOfStock = (Number(batchMed.stock) || 0) <= 0;
+              const disabled = expired || outOfStock;
               const locationText = formatLocationDisplay(batchMed, storageRules);
               const pRate = Number(batchMed.new_rate !== undefined && batchMed.new_rate !== 0 ? batchMed.new_rate : batchMed.cost) || 0;
               const profitDiff = Math.max(0, Number(batchMed.mrp) - pRate);
@@ -1473,24 +1551,40 @@ function BillingPage() {
                       toast.error(`Cannot select expired batch (${batchMed.batch})`);
                       return;
                     }
+                    if (outOfStock) {
+                      toast.error(`No available stock in batch (${batchMed.batch})`);
+                      return;
+                    }
                     setBatchSelectMatches(null);
-                    addItem(batchMed);
-                    toast.success(`Selected batch ${batchMed.batch} for ${batchMed.name}`);
-                    toast.info("Please enter required quantity");
+                    addItem(batchMed, { fromScan: true });
                   }}
                   className={cn(
                     "p-3 rounded-xl border flex items-center justify-between gap-3 transition-all",
                     expired
                       ? "bg-red-50/50 border-red-200 opacity-60 cursor-not-allowed"
-                      : "bg-white border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 cursor-pointer shadow-xs"
+                      : outOfStock
+                        ? "bg-amber-50/40 border-amber-200 opacity-70 cursor-not-allowed"
+                        : "bg-white border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 cursor-pointer shadow-xs"
                   )}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="font-bold text-sm text-slate-900 truncate">
-                      {batchMed.name}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-sm text-slate-900 truncate">
+                        {batchMed.name}
+                      </span>
+                      {batchMed.code && (
+                        <Badge variant="outline" className="font-mono text-[10px] py-0">
+                          {batchMed.code}
+                        </Badge>
+                      )}
+                      {bIdx === 0 && !disabled && (
+                        <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 text-[10px] py-0">
+                          FEFO Recommended
+                        </Badge>
+                      )}
                     </div>
                     <div className="text-xs text-slate-600 truncate mt-0.5">
-                      {[batchMed.company, batchMed.generic].filter(Boolean).join(" • ")}
+                      {[batchMed.company, batchMed.pack ? `Pack: ${batchMed.pack}` : "", batchMed.hsn ? `HSN: ${batchMed.hsn}` : "", batchMed.gst ? `GST: ${batchMed.gst}%` : ""].filter(Boolean).join(" • ")}
                     </div>
                     <div className="flex items-center gap-2 mt-1 flex-wrap text-xs">
                       <span className="font-bold text-slate-800">
@@ -1512,7 +1606,7 @@ function BillingPage() {
                       {expired ? `EXPIRED: ${formatExpiryDisplay(batchMed.expiry).toUpperCase()}` : `EXPIRY: ${formatExpiryDisplay(batchMed.expiry).toUpperCase()}`}
                     </div>
                     <div className="text-[11px] text-slate-600 font-mono">
-                      BATCH: {batchMed.batch}
+                      BATCH: {batchMed.batch?.trim() || "No Batch"}
                     </div>
                   </div>
 
@@ -1681,9 +1775,10 @@ function BillingPage() {
                     }}
                     onKeyDown={handleSearchKeyDown}
                   />
-                  {isSearchingDb && (
+                  {(isSearchingDb || isScanningBarcode) && (
                     <div className="absolute right-9 top-1/2 -translate-y-1/2 flex items-center gap-1 text-[10px] text-emerald-600 font-medium">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {isScanningBarcode && <span>Scanning...</span>}
                     </div>
                   )}
                   {query && (
@@ -1702,6 +1797,17 @@ function BillingPage() {
                   )}
                 </div>
 
+
+                {/* Camera / Manual Barcode Scan Button */}
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setScanOpen(true)}
+                  className="h-11 px-3.5 gap-1.5 font-medium border-slate-300 text-slate-700 hover:bg-slate-50 shrink-0"
+                  title="Scan Barcode"
+                >
+                  <ScanBarcode className="h-4 w-4 text-emerald-600" /> Scan
+                </Button>
 
                 {/* Hold Button */}
                 <Popover>
@@ -1804,9 +1910,16 @@ function BillingPage() {
                                   <Pill className="h-4.5 w-4.5 text-emerald-600" />
                                 </div>
                                 <div className="min-w-0 flex-1">
-                                  {/* Main Brand / Medicine Name — Prominent and Bold */}
-                                  <div className="font-bold text-sm text-slate-900 leading-tight truncate" title={m.name}>
-                                    {m.name}
+                                  {/* Main Brand / Medicine Name & Medicine ID */}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-bold text-sm text-slate-900 leading-tight truncate" title={m.name}>
+                                      {m.name}
+                                    </span>
+                                    {m.code && (
+                                      <Badge variant="outline" className="font-mono text-[10px] py-0 px-1.5 shrink-0 text-slate-600">
+                                        {m.code}
+                                      </Badge>
+                                    )}
                                   </div>
                                   {/* Brand & Manufacturer • Composition */}
                                   <div className="text-xs text-slate-600 mt-0.5 truncate" title={[m.company, m.generic && m.generic !== "Branded" && m.generic !== "Generic" ? m.generic : null].filter(Boolean).join(" • ")}>
@@ -1816,7 +1929,7 @@ function BillingPage() {
                                   </div>
                                   {/* Pack Size */}
                                   <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                                    Pack: {pInfo.packSize} {pInfo.unitLabel}{pInfo.packSize > 1 ? "s" : ""}
+                                    Pack: {pInfo.packSize}{m.units?.trim() ? ` · Unit: ${m.units.trim()}` : ""} · Stock: {m.stock}
                                   </div>
                                 </div>
                               </div>
@@ -1951,7 +2064,7 @@ function BillingPage() {
                                   </div>
                                   {/* Pack Size */}
                                   <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                                    Pack: {pInfo.packSize} {pInfo.unitLabel}{pInfo.packSize > 1 ? "s" : ""}
+                                    Pack: {pInfo.packSize}{alt.units?.trim() ? ` · Unit: ${alt.units.trim()}` : ""}
                                   </div>
                                 </div>
                               </div>
@@ -2131,18 +2244,16 @@ function BillingPage() {
                             </div>
                             <div
                               className="text-[11px] text-slate-500 font-medium truncate cursor-help"
-                              title={[it.company, it.generic].filter(Boolean).join(" • ")}
+                              title={[it.company, it.code ? `Code: ${it.code}` : "", it.hsn ? `HSN: ${it.hsn}` : "", it.pack ? `Pack: ${it.pack}` : ""].filter(Boolean).join(" • ")}
                             >
                               {it.company || "—"}
+                              {it.code && <span className="font-mono text-slate-600 ml-1.5">· {it.code}</span>}
                             </div>
-                            {it.generic && it.generic !== "Branded" && it.generic !== "Generic" && (
-                              <div
-                                className="text-[10px] text-slate-400 truncate cursor-help"
-                                title={it.generic}
-                              >
-                                {it.generic}
-                              </div>
-                            )}
+                            <div className="text-[10px] text-slate-400 truncate flex items-center gap-1.5">
+                              {it.pack && <span>Pack: {it.pack}</span>}
+                              {it.hsn && <span className="font-mono">HSN: {it.hsn}</span>}
+                              <span>MRP ₹{Number(it.mrp).toFixed(2)}</span>
+                            </div>
                           </TableCell>
 
                           {/* 3. Expiry / Batch */}

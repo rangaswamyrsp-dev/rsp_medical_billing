@@ -6,6 +6,7 @@
 
 import { supabase } from "@/lib/supabase";
 import type { Purchase } from "@/lib/store";
+import { calculatePurchaseLine } from "@/lib/purchase-calc";
 
 type DbPurchaseRow = {
   id: string;
@@ -164,17 +165,32 @@ export async function sb_insertPurchase(tenantId: string, purchase: Purchase): P
   // 3. Insert line items using exact database columns
   if (purchase.items && purchase.items.length > 0) {
     const itemRows = purchase.items.map((it, idx) => {
-      const lineTotal = Math.round(it.qty * it.rate * (1 + it.gst / 100));
+      const anyIt = it as any;
+      const calc = calculatePurchaseLine({
+        name: it.name,
+        batch: it.batch,
+        expiry: it.expiry,
+        qty: it.qty,
+        rate: it.rate,
+        gst: it.gst,
+        mrp: it.mrp,
+        pack: it.pack || anyIt.pack,
+        unit: it.units || anyIt.unit,
+        packSize: anyIt.packSize,
+        qtyMode: anyIt.qtyMode,
+      });
+      const lineTotal = Math.round(calc.lineTotal);
       return {
         id: `${purchase.id}_ITEM_${idx + 1}`,
         purchase_id: purchase.id,
         tenant_id: tenantId,
+        medicine_id: anyIt.medicineId || null,
         medicine_name: it.name.trim(),
         batch: it.batch.trim(),
         expiry: it.expiry ? it.expiry.trim() : null,
         quantity: Number(it.qty) || 0,
         purchase_rate: Number(it.rate) || 0,
-        mrp: it.mrp ? Number(it.mrp) : Math.round(Number(it.rate) * 1.4),
+        mrp: it.mrp !== undefined && it.mrp !== null ? Number(it.mrp) : 0,
         gst: Number(it.gst) || 0,
         discount: 0,
         total: lineTotal,
@@ -234,17 +250,32 @@ export async function sb_updatePurchase(
     // Insert new items
     if (purchase.items.length > 0) {
       const itemRows = purchase.items.map((it, idx) => {
-        const lineTotal = Math.round(it.qty * it.rate * (1 + it.gst / 100));
+        const anyIt = it as any;
+        const calc = calculatePurchaseLine({
+          name: it.name,
+          batch: it.batch,
+          expiry: it.expiry,
+          qty: it.qty,
+          rate: it.rate,
+          gst: it.gst,
+          mrp: it.mrp,
+          pack: it.pack || anyIt.pack,
+          unit: it.units || anyIt.unit,
+          packSize: anyIt.packSize,
+          qtyMode: anyIt.qtyMode,
+        });
+        const lineTotal = Math.round(calc.lineTotal);
         return {
           id: `${id}_ITEM_${idx + 1}_${Date.now()}`,
           purchase_id: id,
           tenant_id: tenantId,
+          medicine_id: anyIt.medicineId || null,
           medicine_name: it.name.trim(),
           batch: it.batch.trim(),
           expiry: it.expiry ? it.expiry.trim() : null,
           quantity: Number(it.qty) || 0,
           purchase_rate: Number(it.rate) || 0,
-          mrp: it.mrp ? Number(it.mrp) : Math.round(Number(it.rate) * 1.4),
+          mrp: it.mrp !== undefined && it.mrp !== null ? Number(it.mrp) : 0,
           gst: Number(it.gst) || 0,
           discount: 0,
           total: lineTotal,

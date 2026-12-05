@@ -1,5 +1,6 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, useCallback } from "react";
+import { useTenant } from "@/lib/tenant";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,11 +15,10 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Printer, RotateCcw, Search, ShoppingCart, XCircle, Calendar, Filter, Pencil, Trash2, Loader2, AlertCircle } from "lucide-react";
+import { Printer, RotateCcw, Search, ShoppingCart, XCircle, Calendar, Filter, Pencil, Trash2, RefreshCw, AlertCircle, Loader2 } from "lucide-react";
 import { actions, useStore, type Sale, type SaleItem } from "@/lib/store";
 import { printReceipt } from "@/lib/print";
 import { getUser, CAN } from "@/lib/auth";
-import { useTenant } from "@/lib/tenant";
 import { toast } from "sonner";
 import { parsePaymentAmounts } from "@/lib/payment-utils";
 
@@ -187,7 +187,6 @@ function getSaleReturnInfo(s: Sale, returns: any[]) {
 export type ReturnStatusFilter = "all" | "completed" | "partially_returned" | "returned";
 
 function SalesPage() {
-  const tenant = useTenant();
   const sales = useStore((s) => s.sales);
   const salesReturns = useStore((s) => s.salesReturns);
   const medicines = useStore((s) => s.medicines);
@@ -199,16 +198,30 @@ function SalesPage() {
   const [customFrom, setCustomFrom] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [customTo, setCustomTo] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [me, setMe] = useState<ReturnType<typeof getUser>>(null);
-  const [loading, setLoading] = useState(true);
-  const [fetchError, setFetchError] = useState<string | null>(null);
   const navigate = useNavigate();
 
-  const activeTenantId = (tenant?.id && tenant.id !== "T001" ? tenant.id : null) || (me?.tenantId && me.tenantId !== "T001" ? me.tenantId : null) || "";
+  // ── Tenant-aware loading state ─────────────────────────────────────────────
+  // useTenant() subscribes to the tenant store and re-renders when the active
+  // tenant changes (e.g. after AppLayout.verify() resolves post-refresh).
+  const tenant = useTenant();
+  const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
+  // Resolve the active tenant ID from the reactive useTenant hook first,
+  // then fall back to the auth user object. Never hardcode. Never use "T001".
+  const activeTenantId = useMemo(() => {
+    const fromTenant = tenant?.id && tenant.id !== "T001" ? tenant.id.trim() : "";
+    const fromMe = me?.tenantId && me.tenantId !== "T001" ? me.tenantId.trim() : "";
+    return fromTenant || fromMe || "";
+  }, [tenant, me]);
+
+  // Fetch sales and sales-returns explicitly with the resolved tenant ID.
+  // Using useCallback so the effect dep-array is stable and re-runs only
+  // when activeTenantId actually changes — prevents duplicate fetches.
   const loadData = useCallback(async () => {
     if (!activeTenantId) {
       setLoading(false);
-      setFetchError("Shop authentication session required. Please log in to view sales.");
+      setFetchError("Shop session not found. Please log in again.");
       return;
     }
     setLoading(true);
@@ -218,20 +231,33 @@ function SalesPage() {
         actions.syncSales(activeTenantId),
         actions.syncSalesReturns(activeTenantId),
       ]);
-      if (salesRes?.error) {
-        setFetchError(salesRes.error);
+      const resErr = (salesRes as { error?: string | null })?.error;
+      if (resErr) {
+        console.warn("[SalesPage] loadData: syncSales returned error:", resErr);
+        setFetchError(resErr);
       }
-    } catch (err: any) {
-      setFetchError(err?.message || "Failed to load sales history from database.");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to load sales history from database.";
+      console.error("[SalesPage] loadData error:", err);
+      setFetchError(msg);
     } finally {
       setLoading(false);
     }
   }, [activeTenantId]);
 
+  // Effect 1: read the auth user once on mount (synchronous, no network).
   useEffect(() => {
     setMe(getUser());
-    loadData();
-  }, [loadData]);
+  }, []);
+
+  // Effect 2: fetch data whenever the resolved tenant ID stabilises or changes.
+  // This fires AFTER AppLayout.verify() sets the active tenant, so the race
+  // condition between SalesPage mount and async auth init is eliminated.
+  useEffect(() => {
+    if (activeTenantId) {
+      loadData();
+    }
+  }, [activeTenantId, loadData]);
 
   const canCancel = me ? (CAN[me.role]?.cancelBill ?? true) : false;
   const isShopAdmin = (me?.role as string) === "Shop Admin" || me?.role === "Admin";
@@ -420,11 +446,24 @@ function SalesPage() {
 
   return (
     <div className="p-4 lg:p-6 space-y-4">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
-          <ShoppingCart className="h-6 w-6 text-primary" /> Sales / Invoice History
-        </h1>
-        <p className="text-sm text-muted-foreground">All bills saved to this account — search invoices, view return status, reprint or process returns.</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
+            <ShoppingCart className="h-6 w-6 text-primary" /> Sales / Invoice History
+          </h1>
+          <p className="text-sm text-muted-foreground">All bills saved to this account — search invoices, view return status, reprint or process returns.</p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-9 gap-1.5 text-xs"
+          onClick={() => loadData()}
+          disabled={loading}
+          title="Refresh sales data from database"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          {loading ? "Refreshing…" : "Refresh"}
+        </Button>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-5">
@@ -524,18 +563,6 @@ function SalesPage() {
               </SelectContent>
             </Select>
 
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={loadData}
-              disabled={loading}
-              className="h-9 gap-1.5 text-xs text-slate-700 border-slate-300 hover:bg-slate-50"
-              title="Refresh sales history from database"
-            >
-              <RotateCcw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-blue-600" : ""}`} />
-              Refresh
-            </Button>
-
             {(query || period !== "all" || statusFilter !== "all" || returnFilter !== "all") && (
               <Button
                 variant="ghost"
@@ -572,7 +599,43 @@ function SalesPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filtered.map((s) => {
+              {/* Loading state */}
+              {loading && (
+                <TableRow>
+                  <TableCell colSpan={10} className="text-center py-12">
+                    <div className="flex items-center justify-center gap-2 text-muted-foreground text-sm">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Loading sales history…
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )}
+
+              {/* Error state */}
+              {!loading && fetchError && (
+                <TableRow>
+                  <TableCell colSpan={10} className="text-center py-10">
+                    <div className="flex flex-col items-center gap-3">
+                      <div className="flex items-center gap-2 text-destructive text-sm font-medium">
+                        <AlertCircle className="h-4 w-4" />
+                        {fetchError}
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 gap-1.5 text-xs"
+                        onClick={() => loadData()}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Retry
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )}
+
+              {/* Data rows */}
+              {!loading && !fetchError && filtered.map((s) => {
                 const st = getSaleStatus(s);
                 const ret = getSaleReturnInfo(s, salesReturns);
                 return (
@@ -592,7 +655,12 @@ function SalesPage() {
                       <div className="text-xs text-muted-foreground">{s.phone || "—"}</div>
                     </TableCell>
                     <TableCell className="text-xs">
-                      <span className="font-semibold">{s.items?.length || 0}</span> items
+                      {(s.items?.length || 0) > 0 ? (
+                        <span className="font-semibold">{s.items.length}</span>
+                      ) : (
+                        <span className="text-muted-foreground italic">unavailable</span>
+                      )}
+                      {(s.items?.length || 0) > 0 && " items"}
                     </TableCell>
                     <TableCell>
                       {(() => {
@@ -699,30 +767,9 @@ function SalesPage() {
                   </TableRow>
                 );
               })}
-              {loading && (
-                <TableRow>
-                  <TableCell colSpan={10} className="text-center py-12 text-muted-foreground">
-                    <Loader2 className="h-6 w-6 animate-spin text-primary mx-auto mb-2" />
-                    <p className="text-sm font-medium text-slate-700">Loading invoices from database...</p>
-                  </TableCell>
-                </TableRow>
-              )}
-              {!loading && fetchError && (
-                <TableRow>
-                  <TableCell colSpan={10} className="text-center py-12 text-rose-600">
-                    <AlertCircle className="h-6 w-6 text-rose-500 mx-auto mb-2" />
-                    <p className="text-sm font-semibold">Failed to load invoices</p>
-                    <p className="text-xs text-muted-foreground mt-1 max-w-md mx-auto">{fetchError}</p>
-                    <Button variant="outline" size="sm" onClick={loadData} className="mt-3 gap-1.5 h-8">
-                      <RotateCcw className="h-3.5 w-3.5" /> Retry
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              )}
               {!loading && !fetchError && filtered.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={10} className="text-center py-12 text-muted-foreground">
-                    <ShoppingCart className="h-8 w-8 mx-auto mb-2 text-muted-foreground opacity-30" />
                     No sales found for the selected period.
                   </TableCell>
                 </TableRow>

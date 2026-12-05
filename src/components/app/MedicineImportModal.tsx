@@ -1,5 +1,6 @@
 import {
-  useState, useRef, useEffect, useMemo } from "react";
+  useState, useRef, useEffect, useMemo
+} from "react";
 import {
   Dialog,
   DialogContent,
@@ -27,13 +28,6 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
-import {
-  StorageRule,
-  DEFAULT_STORAGE_RULES,
-  findMatchingStorageRule,
-  resolveSmartStorageLocation,
-  allocateStorageLocationsBatch,
-} from "@/lib/storage-service";
 import { useTenant } from "@/lib/tenant";
 import { getUser } from "@/lib/auth";
 import type { Medicine } from "@/data/medicines";
@@ -46,10 +40,22 @@ import {
   type ParsedImportRow,
 } from "@/lib/inventory-excel";
 import { extractMedicinesFromImageEdgeFn } from "@/lib/vision.functions";
-import { parsePackInfo, calculateStock, formatStockDisplay } from "@/lib/medicine-units";
+import { parsePackInfo, parseNumericPack, isValidNumericPackInput, calculateStock, formatStockDisplay } from "@/lib/medicine-units";
 import { calculatePurchaseInvoiceTotals } from "@/lib/purchase-calc";
 import { supabase } from "@/lib/supabase";
-import { detectDuplicates, normaliseMedName, normalizeMedName, findMatchingMedicine } from "@/lib/medicines-supabase";
+import {
+  detectDuplicates,
+  normaliseMedName,
+  normalizeMedName,
+  findMatchingMedicine,
+  resolveExistingMedicineStorageLocation,
+  cleanStorageBox,
+} from "@/lib/medicines-supabase";
+import {
+  DEFAULT_MEDICINE_TYPE_DEFINITIONS,
+  medicineMatchesTargetType,
+  normalizeMedicineTypeName,
+} from "@/lib/medicine-types-service";
 import { toast } from "sonner";
 
 export interface MedicineImportModalProps {
@@ -79,6 +85,9 @@ export interface InvoiceGroup {
 export interface ExtendedImportRow extends ParsedImportRow {
   invoiceGroupId: string;
   matchedMedicineId?: string | null;
+  matchedMedicineCode?: string | null;
+  isLocationPreserved?: boolean;
+  isLocationLocked?: boolean;
   initialType?: string;
   initialRack?: string;
   initialBox?: string;
@@ -97,15 +106,36 @@ export function MedicineImportModal({
   const existingMedicines = useStore((s) => s.medicines);
   const existingSuppliers = useStore((s) => s.suppliers);
   const existingPurchases = useStore((s) => s.purchases);
-  const storageRules = useStore((s) => s.storageRules) || DEFAULT_STORAGE_RULES;
+  const tenantMedicineTypes = useStore((s) => s.tenantMedicineTypes || []);
+
+  const availableMedicineTypeNames = useMemo(() => {
+    const map = new Map<string, string>();
+    const activeTenantTypes = tenantMedicineTypes.filter((t) => t.is_active);
+    if (activeTenantTypes.length > 0) {
+      activeTenantTypes.forEach((t) => map.set(normalizeMedicineTypeName(t.name), t.name));
+    } else {
+      DEFAULT_MEDICINE_TYPE_DEFINITIONS.forEach((d) => map.set(normalizeMedicineTypeName(d.name), d.name));
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [tenantMedicineTypes]);
+
+  const canonicalizeTypeName = (raw?: string | null): string => {
+    const clean = (raw ?? "").trim();
+    if (!clean) return "";
+    const exactNorm = normalizeMedicineTypeName(clean);
+    const activeTypes = tenantMedicineTypes.filter((t) => t.is_active);
+    const source = activeTypes.length > 0 ? activeTypes.map((t) => t.name) : DEFAULT_MEDICINE_TYPE_DEFINITIONS.map((d) => d.name);
+    const exactMatch = source.find((t) => normalizeMedicineTypeName(t) === exactNorm);
+    if (exactMatch) return exactMatch;
+    const aliasMatch = source.find((t) => medicineMatchesTargetType(clean, t));
+    return aliasMatch || clean;
+  };
 
   const [activeTab, setActiveTab] = useState<"photo" | "excel">(defaultTab);
   const [images, setImages] = useState<ImageUploadItem[]>([]);
   const [readingAll, setReadingAll] = useState(false);
   const [currentScanIndex, setCurrentScanIndex] = useState<number>(0);
   const [saving, setSaving] = useState(false);
-  const [assigningBoxes, setAssigningBoxes] = useState(false);
-  const [invalidRowIds, setInvalidRowIds] = useState<Set<string>>(new Set());
   const [lastScanError, setLastScanError] = useState<string | null>(null);
 
   // Multiple Invoice Groups (each has locked/editable header)
@@ -125,7 +155,10 @@ export function MedicineImportModal({
 
   useEffect(() => {
     setActiveTab(defaultTab);
-  }, [defaultTab, open]);
+    if (open && activeTenantId) {
+      actions.syncTenantMedicineTypes(activeTenantId);
+    }
+  }, [defaultTab, open, activeTenantId]);
 
   useEffect(() => {
     // Security guarantee: permanently clean any legacy client-side AI keys
@@ -157,7 +190,7 @@ export function MedicineImportModal({
               const errBody = await ctx.clone().json().catch(() => null);
               errContext = errBody?.error || (await ctx.clone().text().catch(() => ""));
             }
-          } catch {}
+          } catch { }
 
           if (
             errContext.toLowerCase().includes("tenant") ||
@@ -188,7 +221,7 @@ export function MedicineImportModal({
               const body = await ctx.clone().json().catch(() => null);
               if (body?.error) errDetail = body.error;
             }
-          } catch {}
+          } catch { }
           console.log("AI MODEL DIAGNOSTIC (Error):", errDetail);
         }
       } catch (err: any) {
@@ -207,7 +240,6 @@ export function MedicineImportModal({
     setInvoiceGroups([]);
     setReadingAll(false);
     setLastScanError(null);
-    setInvalidRowIds(new Set());
   };
 
   const fileToDataUrl = (file: File): Promise<string> => {
@@ -251,65 +283,52 @@ export function MedicineImportModal({
         updatedGroups.push(matchedGroup);
       }
 
-      // Requirement 1: When an imported medicine matches an existing medicine,
-      // automatically retrieve its existing Rack Number and Box Number.
+      // When an imported medicine matches an existing medicine (via stable code/ID or composite match),
+      // preserve its existing Rack Number and Box Number across batches without overwriting.
+      // New medicines remain Unassigned until explicitly assigned from Rack Management.
       const existingMatch = findMatchingMedicine(
         { name: r.name, generic: r.drugName, company: r.company },
         currentMeds
       );
 
-      let existingRack = "";
-      let existingBox = "";
-      if (existingMatch) {
-        existingRack = existingMatch.rack?.trim() || "";
-        existingBox =
-          existingMatch.box_no && existingMatch.box_no !== "Branded" && existingMatch.box_no !== "Generic"
-            ? existingMatch.box_no.trim()
-            : "";
+      const resolvedExisting = resolveExistingMedicineStorageLocation(currentMeds, {
+        medicineId: existingMatch?.medicineId,
+        code: existingMatch?.code,
+        name: r.name,
+        generic: r.drugName,
+        company: r.company,
+      });
 
-        // If matched batch record lacked rack/box, search other batches of the same medicine
-        if (!existingRack || !existingBox) {
-          const normMatchName = normalizeMedName(existingMatch.name);
-          const otherBatch = currentMeds.find(
-            (m) =>
-              normalizeMedName(m.name) === normMatchName &&
-              (m.rack || (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic"))
-          );
-          if (otherBatch) {
-            if (!existingRack) existingRack = otherBatch.rack?.trim() || "";
-            if (
-              !existingBox &&
-              otherBatch.box_no &&
-              otherBatch.box_no !== "Branded" &&
-              otherBatch.box_no !== "Generic"
-            ) {
-              existingBox = otherBatch.box_no.trim();
-            }
-          }
-        }
-        // Check configured storage mode for this medicine's type
-        const { rule: medRule } = findMatchingStorageRule(
-          { name: r.name, type: r.type, company: r.company, generic: r.drugName },
-          storageRules
-        );
-        if (medRule?.storage_mode === "box_only") {
-          existingRack = ""; // Rack is not used or required in Box Only mode
-        } else if (medRule?.storage_mode === "rack_only") {
-          existingBox = ""; // Box is not used or required in Rack Only mode
-        }
-      }
+      const existingRack = resolvedExisting?.rack || "";
+      const existingBox = resolvedExisting?.box_no || "";
+      const hasExistingLocation = Boolean(existingRack || existingBox);
 
-      // Requirement 2: If a medicine does not exist in the database, leave its Rack and Box fields empty.
-      // Do not automatically assign a rack or box to new medicines when opening the import screen.
-      const rowRack = r.rack?.trim() || existingRack || "";
-      const rowBox = r.box_no?.trim() || existingBox || "";
+      // Existing medicine location is always preserved; new medicines stay optional/Unassigned.
+      const rowRack = hasExistingLocation ? existingRack : (r.rack?.trim() || "");
+      const rowBox = hasExistingLocation ? existingBox : cleanStorageBox(r.box_no);
+
+      // Preserve extracted Medicine Type first; otherwise keep existing saved type (never wipe with empty)
+      const resolvedType = canonicalizeTypeName(r.type) || existingMatch?.type?.trim() || "";
+      // Preserve Unit (`unit`) independently from Type
+      const resolvedUnit = (r.unit || "").trim() || existingMatch?.units?.trim() || "";
+      // Preserve Category (`Branded | Generic | Local`) when provided
+      const resolvedCategory = (r.category || "").trim() || existingMatch?.category?.trim() || "";
+      // Preserve numeric Pack or fall back to existing numeric Pack (never invent text)
+      const resolvedPack = r.pack?.trim() || (existingMatch?.pack ? String(existingMatch.pack) : "");
 
       newlyAddedExtendedRows.push({
         ...r,
+        type: resolvedType,
+        unit: resolvedUnit,
+        category: resolvedCategory,
+        pack: resolvedPack,
         rack: rowRack,
         box_no: rowBox,
         matchedMedicineId: existingMatch ? existingMatch.id : null,
-        initialType: r.type || "Tablet",
+        matchedMedicineCode: existingMatch?.code || resolvedExisting?.code || null,
+        isLocationPreserved: hasExistingLocation,
+        isLocationLocked: Boolean(resolvedExisting?.isLocked),
+        initialType: resolvedType,
         initialRack: existingRack,
         initialBox: existingBox,
         invoiceGroupId: matchedGroup.id,
@@ -327,94 +346,6 @@ export function MedicineImportModal({
     }
   };
 
-  // Requirement 2 & 3: Assign locations to new medicines using existing Rack Management rules (6 items per box)
-  // Preserves existing medicine locations unless type changed or user requests reassignment.
-  const handleAutoAssignAllModalRows = async () => {
-    if (rows.length === 0) return;
-    setAssigningBoxes(true);
-
-    try {
-      const currentMeds = useStore.getState().medicines;
-      const rawRules = useStore.getState().storageRules;
-      const rules = rawRules && rawRules.length > 0 ? rawRules : DEFAULT_STORAGE_RULES;
-
-      // Identify rows to keep vs rows to assign
-      const rowsToKeep: ExtendedImportRow[] = [];
-      const rowsToAssign: ExtendedImportRow[] = [];
-
-      for (const r of rows) {
-        const isMatchedExisting = Boolean(
-          r.matchedMedicineId ||
-          findMatchingMedicine({ name: r.name, generic: r.drugName, company: r.company }, currentMeds)
-        );
-        const typeUnchanged = normalizeMedName(r.type || "") === normalizeMedName(r.initialType || "");
-
-        const { rule } = findMatchingStorageRule(r, rules);
-        const mode = rule ? (rule.storage_mode === "box_wise" ? "rack_box" : rule.storage_mode) : "rack_box";
-
-        let hasValidLocation = false;
-        if (mode === "rack_only") {
-          hasValidLocation = Boolean(r.rack?.trim());
-        } else if (mode === "box_only") {
-          hasValidLocation = Boolean(r.box_no?.trim() && r.box_no !== "Branded" && r.box_no !== "Generic");
-        } else {
-          hasValidLocation = Boolean(r.rack?.trim() && r.box_no?.trim() && r.box_no !== "Branded" && r.box_no !== "Generic");
-        }
-
-        // Keep row if it already has a valid location assigned (either existing in DB or supplied in Excel / manually entered)
-        if (hasValidLocation) {
-          rowsToKeep.push(r);
-        } else {
-          rowsToAssign.push(r);
-        }
-      }
-
-      if (rowsToAssign.length === 0) {
-        toast.info("All medicines already have storage locations assigned.");
-        return;
-      }
-
-      // Allocate storage locations using rule-aware batch allocator (6 items per box, respects reserved positions & storage mode)
-      const allocated = allocateStorageLocationsBatch(
-        rowsToAssign,
-        [...currentMeds, ...rowsToKeep.map((k) => ({ ...k, id: k.id || "TEMP", name: k.name } as unknown as Medicine))],
-        6,
-        19,
-        rules
-      );
-
-      const allocatedMap = new Map<string, { rack: string; box_no: string }>();
-      rowsToAssign.forEach((item, idx) => {
-        if (item.id && allocated[idx]) {
-          allocatedMap.set(item.id, allocated[idx]);
-        }
-      });
-
-      const updatedRows = rows.map((r) => {
-        const alloc = allocatedMap.get(r.id!);
-        if (alloc) {
-          return {
-            ...r,
-            rack: alloc.rack,
-            box_no: alloc.box_no,
-            initialType: r.type,
-          };
-        }
-        return r;
-      });
-
-      setRows(updatedRows);
-      setInvalidRowIds(new Set());
-      toast.success(
-        `Assigned storage locations to ${rowsToAssign.length} medicine(s) according to configured Rack Management rules!`
-      );
-    } catch (err: any) {
-      toast.error(`Reassignment failed: ${err?.message || String(err)}`);
-    } finally {
-      setAssigningBoxes(false);
-    }
-  };
-
   // Update Group Header fields
   const updateGroupHeader = (groupId: string, patch: Partial<InvoiceGroup>) => {
     setInvoiceGroups((prev) =>
@@ -425,11 +356,11 @@ export function MedicineImportModal({
         prev.map((r) =>
           r.invoiceGroupId === groupId
             ? {
-                ...r,
-                supplier: patch.supplier !== undefined ? patch.supplier : r.supplier,
-                invoiceNo: patch.invoiceNo !== undefined ? patch.invoiceNo : r.invoiceNo,
-                supplierDate: patch.supplierDate !== undefined ? patch.supplierDate : r.supplierDate,
-              }
+              ...r,
+              supplier: patch.supplier !== undefined ? patch.supplier : r.supplier,
+              invoiceNo: patch.invoiceNo !== undefined ? patch.invoiceNo : r.invoiceNo,
+              supplierDate: patch.supplierDate !== undefined ? patch.supplierDate : r.supplierDate,
+            }
             : r
         )
       );
@@ -502,8 +433,9 @@ export function MedicineImportModal({
         invoices.forEach((inv) => {
           (inv.items || []).forEach((m, mIdx) => {
             totalItemsInPhoto++;
-            const packStr = (m.pack || "10's").trim();
-            const packInfo = parsePackInfo(packStr, m.unit || m.type);
+            const parsedPackNum = parseNumericPack(m.pack, { allowLegacyCompound: true });
+            const packStr = parsedPackNum !== undefined ? String(parsedPackNum) : "";
+            const packInfo = parsePackInfo({ pack: parsedPackNum, unit: m.unit, type: m.type });
             const qtyPacks = Number(m.quantity) || 1;
             const extraQty = 0;
             const calculatedStock = calculateStock(qtyPacks, extraQty, packInfo.packSize);
@@ -515,7 +447,8 @@ export function MedicineImportModal({
               supplierDate: inv.supplier_date || "",
               company: m.manufacturer || "",
               drugName: m.drug_name || "", // Drug Name / Composition
-              type: m.type || "Tablet",
+              type: (m.type || "").trim(),
+              category: "",
               hsn: normalizeHsnCode(m.hsn || ""),
               pack: packStr,
               batch: m.batch || "",
@@ -526,7 +459,7 @@ export function MedicineImportModal({
               qtyPacks,
               extraQty,
               stock: calculatedStock,
-              unit: m.unit || packInfo.baseUnit || "Tablet",
+              unit: (m.unit || "").trim(),
               packSize: packInfo.packSize,
               check: packInfo.isAmbiguous ? "Check Pack" : "AI",
               source: imgItem.file.name,
@@ -595,18 +528,14 @@ export function MedicineImportModal({
 
   // ── Row Editing ────────────────────────────────────────────────────────────
   const updateRow = (id: string, patch: Partial<ExtendedImportRow>) => {
-    if (invalidRowIds.has(id) && (patch.rack !== undefined || patch.box_no !== undefined)) {
-      setInvalidRowIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-    }
-
     setRows((prev) =>
       prev.map((r) => {
         if (r.id !== id) return r;
         const merged = { ...r, ...patch };
+        if (r.isLocationPreserved) {
+          merged.rack = r.initialRack || r.rack;
+          merged.box_no = r.initialBox || r.box_no;
+        }
         if (
           patch.pack !== undefined ||
           patch.unit !== undefined ||
@@ -614,11 +543,9 @@ export function MedicineImportModal({
           patch.qtyPacks !== undefined ||
           patch.extraQty !== undefined
         ) {
-          const info = parsePackInfo(merged.pack, merged.unit || merged.type);
+          const numericPack = parseNumericPack(merged.pack);
+          const info = parsePackInfo({ pack: numericPack, unit: merged.unit, type: merged.type });
           merged.packSize = info.packSize;
-          if (!merged.unit || patch.unit === undefined) {
-            merged.unit = info.baseUnit;
-          }
           const qP = Math.max(0, Number(merged.qtyPacks ?? 1) || 0);
           const eQ = Math.max(0, Number(merged.extraQty ?? 0) || 0);
           merged.stock = calculateStock(qP, eQ, info.packSize);
@@ -630,18 +557,10 @@ export function MedicineImportModal({
 
   const removeRow = (id: string) => {
     setRows((prev) => prev.filter((r) => r.id !== id));
-    if (invalidRowIds.has(id)) {
-      setInvalidRowIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-    }
   };
 
   const addBlankRowToGroup = (groupId: string) => {
     const group = invoiceGroups.find((g) => g.id === groupId);
-    const info = parsePackInfo("10x10", "Tablet");
     const blank: ExtendedImportRow = {
       id: `manual-${Date.now()}`,
       invoiceGroupId: groupId,
@@ -651,9 +570,10 @@ export function MedicineImportModal({
       supplierDate: group?.supplierDate || "",
       company: "",
       drugName: "", // Drug Name / Composition
-      type: "Tablet",
+      type: "",
+      category: "Branded",
       hsn: "",
-      pack: "10x10",
+      pack: "",
       batch: "",
       expiry: "",
       mrp: 0,
@@ -661,9 +581,9 @@ export function MedicineImportModal({
       gst: 5,
       qtyPacks: 1,
       extraQty: 0,
-      packSize: info.packSize,
-      stock: calculateStock(1, 0, info.packSize),
-      unit: "Tablet",
+      packSize: 1,
+      stock: 1,
+      unit: "",
       check: "OK",
       rack: "",
       box_no: "",
@@ -725,57 +645,16 @@ export function MedicineImportModal({
       return toast.error("Please ensure all medicines have both a Medicine Name and Batch number.");
     }
 
-    // Requirement 4: Confirm & Add Validation
-    // - Check every medicine row against configured storage rules.
-    // - Existing medicines with valid locations should pass.
-    // - New medicines must have valid assignments according to their storage mode:
-    //   * Rack + Box: requires both rack and box.
-    //   * Box Only: requires box (rack not required).
-    //   * Rack Only: requires rack (box not required).
-    // - Prevent saving incomplete assignments and highlight invalid rows.
-    const latestMedicines = useStore.getState().medicines;
-    const rawRules = useStore.getState().storageRules;
-    const rules = rawRules && rawRules.length > 0 ? rawRules : DEFAULT_STORAGE_RULES;
-    const invalidLocations: string[] = [];
-
-    rows.forEach((r) => {
-      const isExisting = Boolean(
-        r.matchedMedicineId ||
-        findMatchingMedicine({ name: r.name, generic: r.drugName, company: r.company }, latestMedicines)
-      );
-
-      const hasRack = Boolean(r.rack && r.rack.trim());
-      const hasBox = Boolean(r.box_no && r.box_no.trim() && r.box_no !== "Branded" && r.box_no !== "Generic");
-
-      const { rule } = findMatchingStorageRule(r, rules);
-      const mode = rule ? (rule.storage_mode === "box_wise" ? "rack_box" : rule.storage_mode) : "rack_box";
-
-      let isValidLocation = false;
-      if (isExisting) {
-        isValidLocation = hasRack || hasBox;
-      } else {
-        if (mode === "rack_only") {
-          isValidLocation = hasRack;
-        } else if (mode === "box_only") {
-          isValidLocation = hasBox;
-        } else {
-          // rack_box
-          isValidLocation = hasRack && hasBox;
-        }
-      }
-
-      if (!isValidLocation) {
-        invalidLocations.push(r.id!);
-      }
-    });
-
-    if (invalidLocations.length > 0) {
-      setInvalidRowIds(new Set(invalidLocations));
+    const invalidPackRows = rows.filter((r) => !isValidNumericPackInput(r.pack));
+    if (invalidPackRows.length > 0) {
       return toast.error(
-        `Incomplete storage assignments: ${invalidLocations.length} medicine row(s) are missing required Rack/Box location according to their configured storage mode. Click 'Reassign Boxes' to auto-assign them.`
+        `Pack must accept numeric values only (e.g. 1, 10, 20, 100). Fix Pack on "${invalidPackRows[0].name}".`
       );
     }
 
+    // Medicine creation & imports are decoupled from Rack Assignment:
+    //  - Missing Rack/Box never blocks Excel or Photo/OCR imports.
+    //  - Existing / locked medicine storage locations are always preserved across batches.
     setSaving(true);
     try {
       let createdPurchasesCount = 0;
@@ -813,6 +692,7 @@ export function MedicineImportModal({
         // 2. Identify new vs existing medicines in Medicine Master using normalised name matching
         const currentMeds = useStore.getState().medicines;
         const newItemsToCreate: Omit<Medicine, "id">[] = [];
+        const existingBatchUpdates: Array<{ id: string; patch: Partial<Medicine> }> = [];
 
         groupRows.forEach((r) => {
           const normRowName = normalizeMedName(r.name);
@@ -825,6 +705,18 @@ export function MedicineImportModal({
           const mrp = Number(r.mrp) || 0;
           const cost = Number(r.cost) || 0;
           const profit = Math.max(0, mrp - cost);
+          const cleanedRowType = canonicalizeTypeName(r.type);
+          const cleanedRowUnit = (r.unit || "").trim();
+          const numericPack = parseNumericPack(r.pack);
+          const rawCatLower = (r.category || "").trim().toLowerCase();
+          const resolvedRowCategory =
+            rawCatLower === "generic"
+              ? "Generic"
+              : rawCatLower === "local"
+                ? "Local"
+                : rawCatLower === "branded"
+                  ? "Branded"
+                  : undefined;
 
           if (!existingProduct) {
             // Completely new medicine: create new record with new Medicine ID
@@ -836,10 +728,11 @@ export function MedicineImportModal({
                 name: r.name.trim(),
                 company: r.company.trim() || undefined,
                 generic: r.drugName.trim() || undefined,
-                type: r.type.trim() || undefined,
-                units: r.unit?.trim() || r.type?.trim() || undefined,
+                type: cleanedRowType || undefined,
+                units: cleanedRowUnit || undefined,
+                category: resolvedRowCategory || "Branded",
                 hsn: r.hsn.trim() || undefined,
-                pack: r.pack.trim() || undefined,
+                pack: numericPack,
                 batch: r.batch.trim(),
                 expiry: r.expiry.trim() || "2027-12",
                 mrp,
@@ -851,30 +744,35 @@ export function MedicineImportModal({
                 supplier: finalSupplier || undefined,
                 supplierId: resolvedSupplierId,
                 rack: r.rack?.trim() || undefined,
-                box_no: r.box_no?.trim() || undefined,
+                box_no: cleanStorageBox(r.box_no) || undefined,
               });
             }
           } else {
             // Existing product found!
-            // Check if this exact batch already exists
-            const exactBatch = currentMeds.find(
-              (m: Medicine) =>
-                normalizeMedName(m.name) === normRowName &&
-                m.batch.trim().toLowerCase() === r.batch.trim().toLowerCase()
-            );
+            // Check if this exact batch already exists using stable code/ID first
+            const exactBatch = currentMeds.find((m: Medicine) => {
+              const sameProd = existingProduct.code
+                ? (m.code || m.medicineId) === existingProduct.code
+                : normalizeMedName(m.name) === normRowName;
+              return sameProd && m.batch.trim().toLowerCase() === r.batch.trim().toLowerCase();
+            });
 
             if (exactBatch) {
-              // Same batch exists: update metadata/rates
-              actions.updateMedicine(exactBatch.id, {
-                mrp: mrp || exactBatch.mrp,
-                generic: r.drugName.trim() || exactBatch.generic,
-                hsn: r.hsn.trim() || exactBatch.hsn,
-                pack: r.pack.trim() || exactBatch.pack,
-                units: r.unit?.trim() || exactBatch.units,
-                type: r.type.trim() || exactBatch.type,
-                company: r.company.trim() || exactBatch.company,
-                supplier: finalSupplier || exactBatch.supplier,
-                supplierId: resolvedSupplierId || exactBatch.supplierId,
+              // Same batch exists: queue awaited bulk update without clobbering existing type, units, pack, or category
+              existingBatchUpdates.push({
+                id: exactBatch.id,
+                patch: {
+                  mrp: mrp || exactBatch.mrp,
+                  generic: r.drugName.trim() || exactBatch.generic,
+                  hsn: r.hsn.trim() || exactBatch.hsn,
+                  pack: numericPack ?? exactBatch.pack,
+                  units: cleanedRowUnit || exactBatch.units,
+                  type: cleanedRowType || exactBatch.type,
+                  category: resolvedRowCategory || exactBatch.category,
+                  company: r.company.trim() || exactBatch.company,
+                  supplier: finalSupplier || exactBatch.supplier,
+                  supplierId: resolvedSupplierId || exactBatch.supplierId,
+                },
               });
             } else {
               // New batch of existing product: retain Medicine ID (code) and create separate batch record!
@@ -884,15 +782,27 @@ export function MedicineImportModal({
                   m.batch.trim().toLowerCase() === r.batch.trim().toLowerCase()
               );
               if (!alreadyInQueue) {
+                const preservedLoc = resolveExistingMedicineStorageLocation(currentMeds, {
+                  medicineId: existingProduct.medicineId,
+                  code: existingProduct.code,
+                  name: r.name,
+                  generic: r.drugName,
+                  company: r.company,
+                });
+                const resolvedRack = preservedLoc ? preservedLoc.rack : (r.rack?.trim() || undefined);
+                const resolvedBox = preservedLoc ? preservedLoc.box_no : (cleanStorageBox(r.box_no) || undefined);
+
                 newItemsToCreate.push({
                   name: r.name.trim(),
                   code: existingProduct.code, // Reuse existing Medicine ID!
+                  medicineId: existingProduct.medicineId,
                   company: r.company.trim() || existingProduct.company || undefined,
                   generic: r.drugName.trim() || existingProduct.generic || undefined,
-                  type: r.type.trim() || existingProduct.type || undefined,
-                  units: r.unit?.trim() || existingProduct.units || undefined,
+                  type: cleanedRowType || existingProduct.type || undefined,
+                  units: cleanedRowUnit || existingProduct.units || undefined,
+                  category: resolvedRowCategory || existingProduct.category || "Branded",
                   hsn: r.hsn.trim() || existingProduct.hsn || undefined,
-                  pack: r.pack.trim() || existingProduct.pack || undefined,
+                  pack: numericPack ?? existingProduct.pack,
                   batch: r.batch.trim(),
                   expiry: r.expiry.trim() || "2027-12",
                   mrp,
@@ -903,19 +813,29 @@ export function MedicineImportModal({
                   stock: finalSupplier && finalInvoiceNo ? 0 : Number(r.stock) || 0,
                   supplier: finalSupplier || undefined,
                   supplierId: resolvedSupplierId,
-                  rack: r.rack?.trim() || existingProduct?.rack || undefined,
-                  box_no: r.box_no?.trim() || (existingProduct?.box_no && existingProduct.box_no !== "Branded" && existingProduct.box_no !== "Generic" ? existingProduct.box_no : undefined),
+                  rack: resolvedRack || undefined,
+                  box_no: resolvedBox || undefined,
+                  storageLocked: preservedLoc?.isLocked ?? false,
+                  storageStatus: preservedLoc?.isLocked
+                    ? "locked"
+                    : resolvedRack || resolvedBox
+                      ? "assigned"
+                      : "unassigned",
                 });
-                if (existingProduct && (r.rack?.trim() || r.box_no?.trim())) {
-                  actions.updateMedicine(existingProduct.id, {
-                    rack: r.rack?.trim() || existingProduct.rack,
-                    box_no: r.box_no?.trim() || existingProduct.box_no,
-                  });
-                }
               }
             }
           }
         });
+
+        // Persist all existing batch updates atomically in chunks before inserting new ones
+        if (existingBatchUpdates.length > 0) {
+          const updRes = await actions.bulkUpdateMedicines(existingBatchUpdates);
+          if (updRes?.error) {
+            toast.error(`Error updating existing medicines: ${updRes.error}`);
+            setSaving(false);
+            return;
+          }
+        }
 
         // Insert new medicines
         if (newItemsToCreate.length > 0) {
@@ -969,8 +889,9 @@ export function MedicineImportModal({
           }
         } else if (newItemsToCreate.length === 0) {
           // If imported without an invoice and medicines already existed, increment stock directly
+          const latestMedsSnapshot = useStore.getState().medicines;
           groupRows.forEach((r) => {
-            const existing = latestMedicines.find(
+            const existing = latestMedsSnapshot.find(
               (m: Medicine) =>
                 m.name.trim().toLowerCase() === r.name.trim().toLowerCase() &&
                 m.batch.trim().toLowerCase() === r.batch.trim().toLowerCase()
@@ -983,8 +904,10 @@ export function MedicineImportModal({
       }
 
       // Sync both purchases and medicines with Supabase
-      actions.syncPurchases();
-      actions.syncMedicines();
+      await Promise.all([
+        actions.syncPurchases(),
+        actions.syncMedicines(),
+      ]);
 
       toast.success(
         `✓ Successfully imported ${rows.length} medicine item(s) across ${invoiceGroups.length} invoice(s)! Stock and Purchase records are synchronized.`
@@ -1315,611 +1238,577 @@ export function MedicineImportModal({
               {/* SCROLLABLE INVOICE GROUPS & MEDICINE TABLES CONTAINER */}
               <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-thumb]:bg-gray-300 dark:[&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-transparent pb-4">
 
-              {/* RENDER EACH INVOICE GROUP */}
-              {invoiceGroups.map((group, groupIdx) => {
-                const groupRows = rows.filter((r) => r.invoiceGroupId === group.id);
-                const groupUnits = groupRows.reduce((sum, r) => sum + (Number(r.stock) || 0), 0);
-                const groupTotal = groupRows.reduce(
-                  (sum, r) => sum + (Number(r.stock) || 0) * (Number(r.cost) || 0),
-                  0
-                );
+                {/* RENDER EACH INVOICE GROUP */}
+                {invoiceGroups.map((group, groupIdx) => {
+                  const groupRows = rows.filter((r) => r.invoiceGroupId === group.id);
+                  const groupUnits = groupRows.reduce((sum, r) => sum + (Number(r.stock) || 0), 0);
+                  const groupTotal = groupRows.reduce(
+                    (sum, r) => sum + (Number(r.stock) || 0) * (Number(r.cost) || 0),
+                    0
+                  );
 
-                const matchedSupplier = group.supplier.trim()
-                  ? existingSuppliers.find(
+                  const matchedSupplier = group.supplier.trim()
+                    ? existingSuppliers.find(
                       (s) =>
                         s.name.trim().toLowerCase() === group.supplier.trim().toLowerCase() ||
                         s.id.toLowerCase() === group.supplier.trim().toLowerCase()
                     )
-                  : null;
+                    : null;
 
-                const duplicatePurchase = group.invoiceNo.trim()
-                  ? existingPurchases.find(
+                  const duplicatePurchase = group.invoiceNo.trim()
+                    ? existingPurchases.find(
                       (p) =>
                         p.invoiceNo.trim().toLowerCase() === group.invoiceNo.trim().toLowerCase() &&
                         (!group.supplier.trim() || p.supplier.trim().toLowerCase() === group.supplier.trim().toLowerCase())
                     )
-                  : null;
+                    : null;
 
-                return (
-                  <div
-                    key={group.id}
-                    className="rounded-xl border border-sky-200 dark:border-sky-800 bg-card p-4 space-y-3 shadow-sm transition-all"
-                  >
-                    {/* INVOICE HEADER (LIGHT-BLUE THEME) */}
-                    <div className="rounded-lg border border-sky-200/80 dark:border-sky-800/80 bg-sky-50/70 dark:bg-sky-950/30 p-3.5 space-y-3">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold uppercase tracking-wider text-sky-950 dark:text-sky-200 flex items-center gap-1.5">
-                            <Receipt className="h-3.5 w-3.5 text-sky-600" />
-                            INVOICE {groupIdx + 1}
-                            {group.supplier ? ` · ${group.supplier}` : ""}
-                          </span>
-                          {group.isLocked ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-200 border border-sky-300 dark:border-sky-700">
-                              <Lock className="h-3 w-3" /> Locked Header
+                  return (
+                    <div
+                      key={group.id}
+                      className="rounded-xl border border-sky-200 dark:border-sky-800 bg-card p-4 space-y-3 shadow-sm transition-all"
+                    >
+                      {/* INVOICE HEADER (LIGHT-BLUE THEME) */}
+                      <div className="rounded-lg border border-sky-200/80 dark:border-sky-800/80 bg-sky-50/70 dark:bg-sky-950/30 p-3.5 space-y-3">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold uppercase tracking-wider text-sky-950 dark:text-sky-200 flex items-center gap-1.5">
+                              <Receipt className="h-3.5 w-3.5 text-sky-600" />
+                              INVOICE {groupIdx + 1}
+                              {group.supplier ? ` · ${group.supplier}` : ""}
                             </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
-                              <Unlock className="h-3 w-3" /> Editing Header
-                            </span>
-                          )}
+                            {group.isLocked ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-200 border border-sky-300 dark:border-sky-700">
+                                <Lock className="h-3 w-3" /> Locked Header
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
+                                <Unlock className="h-3 w-3" /> Editing Header
+                              </span>
+                            )}
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              updateGroupHeader(group.id, { isLocked: !group.isLocked })
+                            }
+                            className="h-7 text-xs border-sky-300 dark:border-sky-700 text-sky-800 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                          >
+                            {group.isLocked ? "Edit Header" : "Lock Header"}
+                          </Button>
                         </div>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            updateGroupHeader(group.id, { isLocked: !group.isLocked })
-                          }
-                          className="h-7 text-xs border-sky-300 dark:border-sky-700 text-sky-800 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-sky-900/50"
-                        >
-                          {group.isLocked ? "Edit Header" : "Lock Header"}
-                        </Button>
+
+                        {group.isLocked ? (
+                          /* Read-Only Locked Header */
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1 text-xs">
+                            {/* Supplier */}
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Supplier
+                              </span>
+                              <div className="font-semibold text-foreground flex items-center gap-1.5 flex-wrap">
+                                <span className="uppercase">{group.supplier || "—"}</span>
+                                {group.supplier && (
+                                  matchedSupplier ? (
+                                    <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300">
+                                      Existing
+                                    </span>
+                                  ) : (
+                                    <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-300">
+                                      New Supplier
+                                    </span>
+                                  )
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Invoice No */}
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Invoice No
+                              </span>
+                              <div className="font-mono font-semibold text-foreground">
+                                {group.invoiceNo || "—"}
+                              </div>
+                            </div>
+
+                            {/* Supplier Date */}
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Supplier Date
+                              </span>
+                              <div className="font-medium text-foreground">
+                                {group.supplierDate || "—"}
+                              </div>
+                            </div>
+
+                            {/* No. of Items */}
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                No. of Items
+                              </span>
+                              <div className="font-bold text-foreground">
+                                {groupRows.length}{" "}
+                                <span className="text-[11px] font-normal text-muted-foreground">
+                                  ({groupUnits} units)
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Total */}
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Total
+                              </span>
+                              <div className="text-base font-extrabold text-emerald-700 dark:text-emerald-400">
+                                ₹{groupTotal.toLocaleString("en-IN", {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          /* Editable Header */
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                            <div>
+                              <label className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Supplier
+                              </label>
+                              <Input
+                                list={`supplier-list-${group.id}`}
+                                value={group.supplier}
+                                onChange={(e) =>
+                                  updateGroupHeader(group.id, { supplier: e.target.value })
+                                }
+                                placeholder="e.g. AMBIKAA MEDINEEDS"
+                                className="h-8 text-xs uppercase bg-white dark:bg-background border-sky-300 dark:border-sky-800"
+                              />
+                              <datalist id={`supplier-list-${group.id}`}>
+                                {existingSuppliers.map((s) => (
+                                  <option key={s.id} value={s.name} />
+                                ))}
+                              </datalist>
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Invoice No
+                              </label>
+                              <Input
+                                value={group.invoiceNo}
+                                onChange={(e) =>
+                                  updateGroupHeader(group.id, { invoiceNo: e.target.value })
+                                }
+                                placeholder="e.g. 2600073008278"
+                                className="h-8 text-xs font-mono bg-white dark:bg-background border-sky-300 dark:border-sky-800"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-semibold text-muted-foreground uppercase">
+                                Supplier Date
+                              </label>
+                              <Input
+                                value={group.supplierDate}
+                                onChange={(e) =>
+                                  updateGroupHeader(group.id, { supplierDate: e.target.value })
+                                }
+                                placeholder="DD/MM/YYYY or YYYY-MM-DD"
+                                className="h-8 text-xs bg-white dark:bg-background border-sky-300 dark:border-sky-800"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Duplicate Invoice Warning */}
+                        {duplicatePurchase && (
+                          <div className="p-2.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
+                            <span>
+                              Purchase invoice already exists: Invoice <b>#{group.invoiceNo}</b> from supplier <b>{group.supplier}</b> ({duplicatePurchase.date || ""}).
+                            </span>
+                          </div>
+                        )}
                       </div>
 
-                      {group.isLocked ? (
-                        /* Read-Only Locked Header */
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1 text-xs">
-                          {/* Supplier */}
-                          <div className="space-y-0.5">
-                            <span className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Supplier
-                            </span>
-                            <div className="font-semibold text-foreground flex items-center gap-1.5 flex-wrap">
-                              <span className="uppercase">{group.supplier || "—"}</span>
-                              {group.supplier && (
-                                matchedSupplier ? (
-                                  <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300">
-                                    Existing
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-300">
-                                    New Supplier
-                                  </span>
-                                )
-                              )}
-                            </div>
-                          </div>
+                      {/* MEDICINE ITEMS ACTIONS FOR THIS INVOICE */}
+                      <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
+                        <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                          Medicine Items ({groupRows.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => addBlankRowToGroup(group.id)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3" /> Add medicine row to this invoice
+                        </button>
+                      </div>
 
-                          {/* Invoice No */}
-                          <div className="space-y-0.5">
-                            <span className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Invoice No
-                            </span>
-                            <div className="font-mono font-semibold text-foreground">
-                              {group.invoiceNo || "—"}
-                            </div>
-                          </div>
+                      {/* INDEPENDENTLY SCROLLABLE MEDICINE ITEMS TABLE */}
+                      <div className="border border-gray-200 dark:border-gray-800 rounded-lg overflow-auto max-h-[58vh] min-h-[280px] bg-card shadow-xs [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-thumb]:bg-gray-300 dark:[&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-muted/10">
+                        <table className="w-full text-left border-collapse min-w-[1550px]">
+                          <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs border-b shadow-xs">
+                            <tr className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+                              <th className="py-2.5 px-2 w-10 min-w-[40px] text-center bg-muted/95">#</th>
+                              <th className="py-2.5 px-2 w-20 min-w-[80px] text-center bg-muted/95">Status</th>
+                              <th className="py-2.5 px-2.5 min-w-[200px] bg-muted/95">Medicine name</th>
+                              <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">MFR</th>
+                              <th className="py-2.5 px-2.5 min-w-[200px] bg-muted/95">Drug Name / Composition</th>
+                              <th className="py-2.5 px-2.5 min-w-[105px] bg-muted/95">Type</th>
+                              <th className="py-2.5 px-2.5 min-w-[105px] bg-muted/95">Unit</th>
+                              <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">Category</th>
+                              <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">HSN</th>
+                              <th className="py-2.5 px-2.5 min-w-[90px] bg-muted/95">Pack</th>
+                              <th className="py-2.5 px-2.5 min-w-[115px] bg-muted/95">Batch</th>
+                              <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">Expiry</th>
+                              <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">MRP</th>
+                              <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">P. Rate</th>
+                              <th className="py-2.5 px-2.5 min-w-[75px] bg-muted/95">GST %</th>
+                              <th className="py-2.5 px-2.5 min-w-[85px] bg-muted/95">Qty (Packs)</th>
+                              <th className="py-2.5 px-2.5 min-w-[80px] bg-muted/95">Extra Qty</th>
+                              <th className="py-2.5 px-2.5 min-w-[130px] text-right bg-muted/95">Stock (Base Units)</th>
+                              <th className="py-2.5 px-2.5 min-w-[150px] text-center bg-muted/95">Storage Location</th>
+                              <th className="py-2.5 px-2 w-12 text-center bg-muted/95" />
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border text-xs">
+                            {groupRows.map((row, idx) => {
+                              const hasPreservedLocation = Boolean(row.isLocationPreserved);
 
-                          {/* Supplier Date */}
-                          <div className="space-y-0.5">
-                            <span className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Supplier Date
-                            </span>
-                            <div className="font-medium text-foreground">
-                              {group.supplierDate || "—"}
-                            </div>
-                          </div>
+                              return (
+                                <tr
+                                  key={row.id || idx}
+                                  className="hover:bg-muted/30 transition-colors group"
+                                >
+                                  {/* 1. # Index */}
+                                  <td className="py-2 px-2 text-center text-muted-foreground font-mono text-[11px]">
+                                    {idx + 1}
+                                  </td>
 
-                          {/* No. of Items */}
-                          <div className="space-y-0.5">
-                            <span className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              No. of Items
-                            </span>
-                            <div className="font-bold text-foreground">
-                              {groupRows.length}{" "}
-                              <span className="text-[11px] font-normal text-muted-foreground">
-                                ({groupUnits} units)
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Total */}
-                          <div className="space-y-0.5">
-                            <span className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Total
-                            </span>
-                            <div className="text-base font-extrabold text-emerald-700 dark:text-emerald-400">
-                              ₹{groupTotal.toLocaleString("en-IN", {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </div>
-                          </div>
-                        </div>
-                      ) : (
-                        /* Editable Header */
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                          <div>
-                            <label className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Supplier
-                            </label>
-                            <Input
-                              list={`supplier-list-${group.id}`}
-                              value={group.supplier}
-                              onChange={(e) =>
-                                updateGroupHeader(group.id, { supplier: e.target.value })
-                              }
-                              placeholder="e.g. AMBIKAA MEDINEEDS"
-                              className="h-8 text-xs uppercase bg-white dark:bg-background border-sky-300 dark:border-sky-800"
-                            />
-                            <datalist id={`supplier-list-${group.id}`}>
-                              {existingSuppliers.map((s) => (
-                                <option key={s.id} value={s.name} />
-                              ))}
-                            </datalist>
-                          </div>
-
-                          <div>
-                            <label className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Invoice No
-                            </label>
-                            <Input
-                              value={group.invoiceNo}
-                              onChange={(e) =>
-                                updateGroupHeader(group.id, { invoiceNo: e.target.value })
-                              }
-                              placeholder="e.g. 2600073008278"
-                              className="h-8 text-xs font-mono bg-white dark:bg-background border-sky-300 dark:border-sky-800"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="text-[10px] font-semibold text-muted-foreground uppercase">
-                              Supplier Date
-                            </label>
-                            <Input
-                              value={group.supplierDate}
-                              onChange={(e) =>
-                                updateGroupHeader(group.id, { supplierDate: e.target.value })
-                              }
-                              placeholder="DD/MM/YYYY or YYYY-MM-DD"
-                              className="h-8 text-xs bg-white dark:bg-background border-sky-300 dark:border-sky-800"
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Duplicate Invoice Warning */}
-                      {duplicatePurchase && (
-                        <div className="p-2.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
-                          <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
-                          <span>
-                            Purchase invoice already exists: Invoice <b>#{group.invoiceNo}</b> from supplier <b>{group.supplier}</b> ({duplicatePurchase.date || ""}).
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* MEDICINE ITEMS ACTIONS FOR THIS INVOICE */}
-                    <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
-                      <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                        Medicine Items ({groupRows.length})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => addBlankRowToGroup(group.id)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                      >
-                        <Plus className="h-3 w-3" /> Add medicine row to this invoice
-                      </button>
-                    </div>
-
-                    {/* INDEPENDENTLY SCROLLABLE MEDICINE ITEMS TABLE */}
-                    <div className="border border-gray-200 dark:border-gray-800 rounded-lg overflow-auto max-h-[58vh] min-h-[280px] bg-card shadow-xs [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2.5 [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-thumb]:bg-gray-300 dark:[&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-muted/10">
-                      <table className="w-full text-left border-collapse min-w-[1550px]">
-                        <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs border-b shadow-xs">
-                          <tr className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
-                            <th className="py-2.5 px-2 w-10 min-w-[40px] text-center bg-muted/95">#</th>
-                            <th className="py-2.5 px-2 w-20 min-w-[80px] text-center bg-muted/95">Status</th>
-                            <th className="py-2.5 px-2.5 min-w-[200px] bg-muted/95">Medicine name</th>
-                            <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">MFR</th>
-                            <th className="py-2.5 px-2.5 min-w-[200px] bg-muted/95">Drug Name / Composition</th>
-                            <th className="py-2.5 px-2.5 min-w-[105px] bg-muted/95">Type</th>
-                            <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">HSN</th>
-                            <th className="py-2.5 px-2.5 min-w-[90px] bg-muted/95">Pack</th>
-                            <th className="py-2.5 px-2.5 min-w-[115px] bg-muted/95">Batch</th>
-                            <th className="py-2.5 px-2.5 min-w-[100px] bg-muted/95">Expiry</th>
-                            <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">MRP</th>
-                            <th className="py-2.5 px-2.5 min-w-[95px] bg-muted/95">P. Rate</th>
-                            <th className="py-2.5 px-2.5 min-w-[75px] bg-muted/95">GST %</th>
-                            <th className="py-2.5 px-2.5 min-w-[85px] bg-muted/95">Qty (Packs)</th>
-                            <th className="py-2.5 px-2.5 min-w-[80px] bg-muted/95">Extra Qty</th>
-                            <th className="py-2.5 px-2.5 min-w-[90px] bg-muted/95">Unit</th>
-                            <th className="py-2.5 px-2.5 min-w-[130px] text-right bg-muted/95">Stock (Base Units)</th>
-                            <th className="py-2.5 px-2.5 min-w-[150px] text-center bg-muted/95">Storage Location</th>
-                            <th className="py-2.5 px-2 w-12 text-center bg-muted/95" />
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border text-xs">
-                          {groupRows.map((row, idx) => {
-                            const isLocationInvalid = invalidRowIds.has(row.id!);
-                            const { rule: rowRule } = findMatchingStorageRule(row, storageRules);
-                            const rowMode = rowRule ? (rowRule.storage_mode === "box_wise" ? "rack_box" : rowRule.storage_mode) : "rack_box";
-                            const isRackReq = rowMode === "rack_box" || rowMode === "rack_only";
-                            const isBoxReq = rowMode === "rack_box" || rowMode === "box_only";
-
-                            const isRackMissing = isLocationInvalid && isRackReq && !row.rack?.trim();
-                            const isBoxMissing =
-                              isLocationInvalid &&
-                              isBoxReq &&
-                              (!row.box_no?.trim() ||
-                                row.box_no === "Branded" ||
-                                row.box_no === "Generic");
-
-                            return (
-                              <tr
-                                key={row.id || idx}
-                                className={`hover:bg-muted/30 transition-colors group ${
-                                  isLocationInvalid ? "bg-red-50/20 dark:bg-red-950/20" : ""
-                                }`}
-                              >
-                                {/* 1. # Index */}
-                                <td className="py-2 px-2 text-center text-muted-foreground font-mono text-[11px]">
-                                  {idx + 1}
-                                </td>
-
-                                {/* 2. Medicine Duplicate Status */}
-                                <td className="py-2 px-2 text-center whitespace-nowrap">
-                                  {(() => {
-                                    const dr = getDuplicateResult(row.id!);
-                                    if (dr.status === "existing") {
+                                  {/* 2. Medicine Duplicate Status */}
+                                  <td className="py-2 px-2 text-center whitespace-nowrap">
+                                    {(() => {
+                                      const dr = getDuplicateResult(row.id!);
+                                      if (dr.status === "existing") {
+                                        return (
+                                          <span
+                                            className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-default"
+                                            title={`Existing medicine: ${dr.match?.name} (${dr.match?.code ?? dr.match?.id})`}
+                                          >
+                                            Existing · {dr.match?.code ?? ""}
+                                          </span>
+                                        );
+                                      }
+                                      if (dr.status === "review") {
+                                        return (
+                                          <span
+                                            className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 cursor-default"
+                                            title={`Possible match: ${dr.match?.name} (${dr.match?.code ?? dr.match?.id}) — composition differs. Review before confirming.`}
+                                          >
+                                            Review
+                                          </span>
+                                        );
+                                      }
                                       return (
-                                        <span
-                                          className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-default"
-                                          title={`Existing medicine: ${dr.match?.name} (${dr.match?.code ?? dr.match?.id})`}
-                                        >
-                                          Existing · {dr.match?.code ?? ""}
+                                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                                          New
                                         </span>
                                       );
-                                    }
-                                    if (dr.status === "review") {
-                                      return (
-                                        <span
-                                          className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 cursor-default"
-                                          title={`Possible match: ${dr.match?.name} (${dr.match?.code ?? dr.match?.id}) — composition differs. Review before confirming.`}
-                                        >
-                                          Review
-                                        </span>
-                                      );
-                                    }
-                                    return (
-                                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
-                                        New
-                                      </span>
-                                    );
-                                  })()}
-                                </td>
+                                    })()}
+                                  </td>
 
-                                {/* 3. Medicine name */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.name}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { name: e.target.value })
-                                    }
-                                    className={`h-9 text-xs font-medium rounded-lg bg-white dark:bg-background ${
-                                      !row.name.trim()
+                                  {/* 3. Medicine name */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.name}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { name: e.target.value })
+                                      }
+                                      className={`h-9 text-xs font-medium rounded-lg bg-white dark:bg-background ${!row.name.trim()
                                         ? "border-red-400 focus-visible:ring-red-400"
                                         : "border-gray-200 dark:border-gray-800"
-                                    }`}
-                                    placeholder="Medicine Name"
-                                  />
-                                </td>
+                                        }`}
+                                      placeholder="Medicine Name"
+                                    />
+                                  </td>
 
-                                {/* 4. MFR */}
+                                  {/* 4. MFR */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.company}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, {
+                                          company: e.target.value.toUpperCase(),
+                                        })
+                                      }
+                                      className="h-9 text-xs font-mono uppercase rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
+                                      placeholder="MFR"
+                                    />
+                                  </td>
+
+                                  {/* 5. Drug Name / Composition (Category removed) */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.drugName}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { drugName: e.target.value })
+                                      }
+                                      className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
+                                      placeholder="Active Composition / Salt"
+                                    />
+                                  </td>
+
+                                  {/* 6. Medicine Type */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.type}
+                                      list="import-med-types-list"
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { type: e.target.value })
+                                      }
+                                      className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
+                                      placeholder="Tablet / Syrup / Gel"
+                                    />
+                                    <datalist id="import-med-types-list">
+                                      {availableMedicineTypeNames.map((tName) => (
+                                        <option key={tName} value={tName} />
+                                      ))}
+                                    </datalist>
+                                  </td>
+
+                                {/* 6b. Unit */}
                                 <td className="py-2 px-2.5">
                                   <Input
-                                    value={row.company}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, {
-                                        company: e.target.value.toUpperCase(),
-                                      })
-                                    }
-                                    className="h-9 text-xs font-mono uppercase rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
-                                    placeholder="MFR"
-                                  />
-                                </td>
-
-                                {/* 5. Drug Name / Composition (Category removed) */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.drugName}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { drugName: e.target.value })
-                                    }
-                                    className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
-                                    placeholder="Active Composition / Salt"
-                                  />
-                                </td>
-
-                                {/* 6. Type */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.type}
-                                    list="import-med-types-list"
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { type: e.target.value })
-                                    }
-                                    className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
-                                    placeholder="Tablet / Syrup"
-                                  />
-                                  <datalist id="import-med-types-list">
-                                    <option value="Tablet" />
-                                    <option value="Capsule" />
-                                    <option value="Syrup" />
-                                    <option value="Injection" />
-                                    <option value="Drops" />
-                                    <option value="Ointment" />
-                                    <option value="Cream" />
-                                    <option value="Liquid" />
-                                    <option value="Gel" />
-                                    <option value="Powder" />
-                                    <option value="General" />
-                                  </datalist>
-                                </td>
-
-                                {/* 7. HSN (Strictly Optional: neutral placeholder, no red outline) */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.hsn}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { hsn: e.target.value })
-                                    }
-                                    className="h-9 text-xs font-mono rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background placeholder:text-muted-foreground/60"
-                                    placeholder="Optional"
-                                  />
-                                </td>
-
-                                {/* 8. Pack */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.pack}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { pack: e.target.value })
-                                    }
-                                    className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
-                                    placeholder="10x10"
-                                  />
-                                </td>
-
-                                {/* 9. Batch */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.batch}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { batch: e.target.value })
-                                    }
-                                    className={`h-9 text-xs font-mono uppercase rounded-lg bg-white dark:bg-background ${
-                                      !row.batch.trim()
-                                        ? "border-red-400 focus-visible:ring-red-400"
-                                        : "border-gray-200 dark:border-gray-800"
-                                    }`}
-                                    placeholder="Batch"
-                                  />
-                                </td>
-
-                                {/* 10. Expiry */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.expiry}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, { expiry: e.target.value })
-                                    }
-                                    className="h-9 text-xs font-mono rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
-                                    placeholder="YYYY-MM"
-                                  />
-                                </td>
-
-                                {/* 11. MRP */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    type="number"
-                                    step="any"
-                                    value={row.mrp || ""}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, {
-                                        mrp: Number(e.target.value) || 0,
-                                      })
-                                    }
-                                    className="h-9 text-xs text-right font-medium rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                    placeholder="0.00"
-                                  />
-                                </td>
-
-                                {/* 12. Purchase */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    type="number"
-                                    step="any"
-                                    value={row.cost || ""}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, {
-                                        cost: Number(e.target.value) || 0,
-                                      })
-                                    }
-                                    className="h-9 text-xs text-right rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                    placeholder="0.00"
-                                  />
-                                </td>
-
-                                {/* 13. GST % */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    type="number"
-                                    value={row.gst}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, {
-                                        gst: Number(e.target.value) || 0,
-                                      })
-                                    }
-                                    className="h-9 text-xs text-center rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                    placeholder="5"
-                                  />
-                                </td>
-
-                                {/* 14. Qty (Packs) */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    type="number"
-                                    min={0}
-                                    value={row.qtyPacks ?? (row.packSize && row.packSize > 1 ? Math.floor((row.stock || 0) / row.packSize) : (row.stock ?? 1))}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, {
-                                        qtyPacks: Math.max(0, parseInt(e.target.value, 10) || 0),
-                                      })
-                                    }
-                                    className="h-9 text-xs text-center font-medium rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                    placeholder="1"
-                                  />
-                                </td>
-
-                                {/* 15. Extra Qty */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    type="number"
-                                    min={0}
-                                    value={row.extraQty ?? 0}
-                                    onChange={(e) =>
-                                      updateRow(row.id!, {
-                                        extraQty: Math.max(0, parseInt(e.target.value, 10) || 0),
-                                      })
-                                    }
-                                    className="h-9 text-xs text-center font-medium rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                    placeholder="0"
-                                  />
-                                </td>
-
-                                {/* 16. Unit */}
-                                <td className="py-2 px-2.5">
-                                  <Input
-                                    value={row.unit || row.type || "Tablet"}
+                                    value={row.unit || ""}
                                     onChange={(e) =>
                                       updateRow(row.id!, { unit: e.target.value })
                                     }
                                     className="h-9 text-xs rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
-                                    placeholder="Tablet"
+                                    placeholder="500mg / 15g / 100ml / 1L"
                                   />
                                 </td>
 
-                                {/* 17. Stock (Base Units) */}
-                                <td className="py-2 px-2.5 text-right whitespace-nowrap">
-                                  <div className="font-semibold text-xs text-foreground tabular-nums">
-                                    {row.stock ?? 0} {row.unit || "Units"}
-                                  </div>
-                                  {(row.packSize || 1) > 1 && (
-                                    <div className="text-[10px] text-muted-foreground tabular-nums">
-                                      {formatStockDisplay(row.stock || 0, row.packSize || 1, row.unit, row.pack).breakdown}
-                                    </div>
-                                  )}
-                                </td>
+                                  {/* 6c. Category */}
+                                  <td className="py-2 px-2.5">
+                                    <select
+                                      value={row.category || "Branded"}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { category: e.target.value })
+                                      }
+                                      className="h-9 w-full rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-background px-2 text-xs"
+                                      aria-label="Category"
+                                    >
+                                      <option value="Branded">Branded</option>
+                                      <option value="Generic">Generic</option>
+                                      <option value="Local">Local</option>
+                                    </select>
+                                  </td>
 
-                                {/* 18. Rack + Box No. */}
-                                <td className="py-2 px-2.5 text-center">
-                                  <div className="flex flex-col items-center gap-0.5">
-                                    {rowMode === "rack_only" ? (
-                                      <div className="flex items-center justify-center gap-1">
-                                        <Input
-                                          value={row.rack || ""}
-                                          onChange={(e) => updateRow(row.id!, { rack: e.target.value })}
-                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-28 px-1 transition-colors ${
-                                            isRackMissing
-                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
-                                              : "border-gray-200 dark:border-gray-800"
-                                          }`}
-                                          placeholder="Shelf / Rack"
-                                          title="Rack Only mode (e.g. R-SYR01)"
-                                        />
+                                  {/* 7. HSN (Strictly Optional: neutral placeholder, no red outline) */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.hsn}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { hsn: e.target.value })
+                                      }
+                                      className="h-9 text-xs font-mono rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background placeholder:text-muted-foreground/60"
+                                      placeholder="Optional"
+                                    />
+                                  </td>
+
+                                  {/* 8. Pack (Numeric values only: 1, 10, 20, 100) */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      type="number"
+                                      min={1}
+                                      step={1}
+                                      inputMode="numeric"
+                                      value={row.pack}
+                                      onChange={(e) => {
+                                        const digits = e.target.value.replace(/[^0-9]/g, "");
+                                        updateRow(row.id!, { pack: digits });
+                                      }}
+                                      className={`h-9 text-xs font-mono rounded-lg bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${!isValidNumericPackInput(row.pack)
+                                        ? "border-red-400 focus-visible:ring-red-400"
+                                        : "border-gray-200 dark:border-gray-800"
+                                        }`}
+                                      placeholder="10"
+                                      title="Numeric pack count only (e.g. 1, 10, 20, 100)"
+                                    />
+                                  </td>
+
+                                  {/* 9. Batch */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.batch}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { batch: e.target.value })
+                                      }
+                                      className={`h-9 text-xs font-mono uppercase rounded-lg bg-white dark:bg-background ${!row.batch.trim()
+                                        ? "border-red-400 focus-visible:ring-red-400"
+                                        : "border-gray-200 dark:border-gray-800"
+                                        }`}
+                                      placeholder="Batch"
+                                    />
+                                  </td>
+
+                                  {/* 10. Expiry */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      value={row.expiry}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, { expiry: e.target.value })
+                                      }
+                                      className="h-9 text-xs font-mono rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background"
+                                      placeholder="YYYY-MM"
+                                    />
+                                  </td>
+
+                                  {/* 11. MRP */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      type="number"
+                                      step="any"
+                                      value={row.mrp || ""}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, {
+                                          mrp: Number(e.target.value) || 0,
+                                        })
+                                      }
+                                      className="h-9 text-xs text-right font-medium rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                      placeholder="0.00"
+                                    />
+                                  </td>
+
+                                  {/* 12. Purchase */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      type="number"
+                                      step="any"
+                                      value={row.cost || ""}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, {
+                                          cost: Number(e.target.value) || 0,
+                                        })
+                                      }
+                                      className="h-9 text-xs text-right rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                      placeholder="0.00"
+                                    />
+                                  </td>
+
+                                  {/* 13. GST % */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      type="number"
+                                      value={row.gst}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, {
+                                          gst: Number(e.target.value) || 0,
+                                        })
+                                      }
+                                      className="h-9 text-xs text-center rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                      placeholder="5"
+                                    />
+                                  </td>
+
+                                  {/* 14. Qty (Packs) */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      value={row.qtyPacks ?? (row.packSize && row.packSize > 1 ? Math.floor((row.stock || 0) / row.packSize) : (row.stock ?? 1))}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, {
+                                          qtyPacks: Math.max(0, parseInt(e.target.value, 10) || 0),
+                                        })
+                                      }
+                                      className="h-9 text-xs text-center font-medium rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                      placeholder="1"
+                                    />
+                                  </td>
+
+                                  {/* 15. Extra Qty */}
+                                  <td className="py-2 px-2.5">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      value={row.extraQty ?? 0}
+                                      onChange={(e) =>
+                                        updateRow(row.id!, {
+                                          extraQty: Math.max(0, parseInt(e.target.value, 10) || 0),
+                                        })
+                                      }
+                                      className="h-9 text-xs text-center font-medium rounded-lg border-gray-200 dark:border-gray-800 bg-white dark:bg-background [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                      placeholder="0"
+                                    />
+                                  </td>
+
+                                  {/* 16. Stock (Base Units) */}
+                                  <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                                    <div className="font-semibold text-xs text-foreground tabular-nums">
+                                      {row.stock ?? 0} {row.unit || "Units"}
+                                    </div>
+                                    {(row.packSize || 1) > 1 && (
+                                      <div className="text-[10px] text-muted-foreground tabular-nums">
+                                        {formatStockDisplay(row.stock || 0, row.packSize || 1, row.unit, undefined).breakdown}
                                       </div>
-                                    ) : rowMode === "box_only" ? (
-                                      <div className="flex items-center justify-center gap-1">
-                                        <Input
-                                          value={row.box_no || ""}
-                                          onChange={(e) => updateRow(row.id!, { box_no: e.target.value })}
-                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-28 px-1 transition-colors ${
-                                            isBoxMissing
-                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
-                                              : "border-gray-200 dark:border-gray-800"
-                                          }`}
-                                          placeholder="e.g. B-001"
-                                          title="Box Only mode (e.g. B-001 or Box-21)"
-                                        />
+                                    )}
+                                  </td>
+
+                                  {/* 18. Optional Storage Location (Never blocks import; preserves existing) */}
+                                  <td className="py-2 px-2.5 text-center">
+                                    {hasPreservedLocation ? (
+                                      <div className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-[11px] font-mono text-blue-700 dark:text-blue-300">
+                                        {row.isLocationLocked && <Lock className="h-3 w-3 shrink-0" />}
+                                        <span>
+                                          {[row.rack, cleanStorageBox(row.box_no)].filter(Boolean).join(" / ")}
+                                        </span>
                                       </div>
                                     ) : (
                                       <div className="flex items-center justify-center gap-1">
                                         <Input
                                           value={row.rack || ""}
                                           onChange={(e) => updateRow(row.id!, { rack: e.target.value })}
-                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-16 px-1 transition-colors ${
-                                            isRackMissing
-                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
-                                              : "border-gray-200 dark:border-gray-800"
-                                          }`}
+                                          className="h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-14 px-1 border-gray-200 dark:border-gray-800"
                                           placeholder="Rack"
-                                          title="Rack / Shelf No."
+                                          title="Optional Rack No. (leave empty to assign later in Rack Management)"
                                         />
-                                        <span className="text-muted-foreground text-xs font-bold">+</span>
+                                        <span className="text-muted-foreground text-xs">+</span>
                                         <Input
-                                          value={row.box_no || ""}
+                                          value={cleanStorageBox(row.box_no)}
                                           onChange={(e) => updateRow(row.id!, { box_no: e.target.value })}
-                                          className={`h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-16 px-1 transition-colors ${
-                                            isBoxMissing
-                                              ? "border-red-500 ring-1 ring-red-400 bg-red-50/50 dark:bg-red-950/30"
-                                              : "border-gray-200 dark:border-gray-800"
-                                          }`}
+                                          className="h-8 text-xs font-mono text-center rounded-lg bg-white dark:bg-background w-16 px-1 border-gray-200 dark:border-gray-800"
                                           placeholder="Box"
-                                          title="Box No."
+                                          title="Optional Box No. (leave empty to assign later in Rack Management)"
                                         />
                                       </div>
                                     )}
-                                    {isLocationInvalid && (
-                                      <span className="text-[10px] text-red-600 dark:text-red-400 font-semibold leading-tight">
-                                        {rowMode === "rack_only" ? "Rack required" : rowMode === "box_only" ? "Box required" : "Location required"}
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
+                                  </td>
 
-                                {/* 19. Delete Action */}
-                                <td className="py-2 px-2 text-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => removeRow(row.id!)}
-                                    className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                                    title="Remove row"
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                                  {/* 19. Delete Action */}
+                                  <td className="py-2 px-2 text-center">
+                                    <button
+                                      type="button"
+                                      onClick={() => removeRow(row.id!)}
+                                      className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                                      title="Remove row"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1965,26 +1854,10 @@ export function MedicineImportModal({
 
             {/* Right: Actions */}
             <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end flex-wrap">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={handleAutoAssignAllModalRows}
-                disabled={rows.length === 0 || assigningBoxes || saving}
-                className="h-9 px-3.5 text-xs font-semibold rounded-lg border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 gap-1.5 cursor-pointer shadow-xs transition-all"
-                title="Auto-assign locations for new medicines according to Rack Management rules (6 items per box)"
-              >
-                {assigningBoxes ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
-                    <span>Assigning...</span>
-                  </>
-                ) : (
-                  <>
-                    <Boxes className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>Reassign Boxes (6/box)</span>
-                  </>
-                )}
-              </Button>
+              <span className="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-muted-foreground bg-muted/60 px-2.5 py-1.5 rounded-lg border border-border">
+                <Boxes className="h-3.5 w-3.5 text-muted-foreground" />
+                New items import as Unassigned (assign in Rack Management)
+              </span>
 
               <Button
                 type="button"

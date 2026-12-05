@@ -19,9 +19,11 @@ import {
 import {
   Boxes, Layers, Plus, Pencil, Trash2, ArrowUpDown, Check, ShieldAlert,
   Search, Filter, MoveRight, History, PackageCheck, AlertCircle, Info, Lock,
-  ChevronRight, RefreshCw, BarChart2, CheckCircle2, XCircle, LayoutGrid
+  ChevronRight, RefreshCw, BarChart2, CheckCircle2, XCircle, LayoutGrid, Tag
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
+import { MedicineTypesTab } from "@/components/storage/MedicineTypesTab";
+import { normalizeMedicineTypeName } from "@/lib/medicine-types-service";
 import { useTenant } from "@/lib/tenant";
 import type { Medicine } from "@/data/medicines";
 import {
@@ -52,8 +54,9 @@ export default function RackManagementPage() {
 
   const medicines = useStore((s) => s.medicines);
   const rules = useStore((s) => s.storageRules || []);
+  const tenantMedicineTypes = useStore((s) => s.tenantMedicineTypes || []);
 
-  const [activeTab, setActiveTab] = useState<"overview" | "rules" | "racks" | "history">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "rules" | "racks" | "types" | "history">("overview");
   const [movements, setMovements] = useState<StorageMovement[]>([]);
   const [loadingMovements, setLoadingMovements] = useState(false);
 
@@ -150,6 +153,7 @@ export default function RackManagementPage() {
   useEffect(() => {
     actions.syncMedicines(currentTenantId);
     actions.syncStorageRules(currentTenantId);
+    actions.syncTenantMedicineTypes(currentTenantId);
     loadMovementHistory();
   }, [currentTenantId]);
 
@@ -163,17 +167,28 @@ export default function RackManagementPage() {
     }
   };
 
-  // Distinct database attributes for filter multi-select
+  // Distinct database attributes & centralized active tenant medicine types for rule selector
   const distinctTypes = useMemo(() => {
-    const set = new Set<string>();
-    medicines.forEach((m) => {
-      const t = (m.type || m.units || "").trim();
-      if (t) set.add(t);
+    const map = new Map<string, string>();
+    tenantMedicineTypes.forEach((t) => {
+      if (t.is_active && t.name.trim()) {
+        map.set(normalizeMedicineTypeName(t.name), t.name.trim());
+      }
     });
-    // Add common types if empty
-    ["Tablet", "Capsule", "Syrup", "Injection", "Ointment", "Drops", "Powder", "Liquid", "General"].forEach((t) => set.add(t));
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [medicines]);
+    medicines.forEach((m) => {
+      const t = (m.type || "").trim();
+      if (t && !map.has(normalizeMedicineTypeName(t))) {
+        map.set(normalizeMedicineTypeName(t), t);
+      }
+    });
+    (ruleForm.medicine_types || []).forEach((t) => {
+      const clean = (t || "").trim();
+      if (clean && clean !== "ALL" && !map.has(normalizeMedicineTypeName(clean))) {
+        map.set(normalizeMedicineTypeName(clean), clean);
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [tenantMedicineTypes, medicines, ruleForm.medicine_types]);
 
   const distinctCompanies = useMemo(() => {
     const set = new Set<string>();
@@ -473,7 +488,7 @@ export default function RackManagementPage() {
 
       {/* Tabs Navigation */}
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="w-full">
-        <TabsList className="grid grid-cols-2 md:grid-cols-4 w-full md:w-auto h-auto p-1 bg-muted/60">
+        <TabsList className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 w-full md:w-auto h-auto p-1 bg-muted/60">
           <TabsTrigger value="overview" className="flex items-center gap-1.5 py-2">
             <BarChart2 className="h-4 w-4" /> Storage Overview
           </TabsTrigger>
@@ -482,6 +497,9 @@ export default function RackManagementPage() {
           </TabsTrigger>
           <TabsTrigger value="racks" className="flex items-center gap-1.5 py-2">
             <LayoutGrid className="h-4 w-4" /> Physical Racks ({rackLayouts.length})
+          </TabsTrigger>
+          <TabsTrigger value="types" className="flex items-center gap-1.5 py-2">
+            <Tag className="h-4 w-4" /> Target Types ({tenantMedicineTypes.filter((t) => t.is_active).length})
           </TabsTrigger>
           <TabsTrigger value="history" className="flex items-center gap-1.5 py-2">
             <History className="h-4 w-4" /> Movement History ({movements.length})
@@ -896,7 +914,19 @@ export default function RackManagementPage() {
           </div>
         </TabsContent>
 
-        {/* ── 4. MOVEMENT HISTORY TAB ───────────────────────────────────────── */}
+        {/* ── 4. MEDICINE TARGET TYPES TAB ──────────────────────────────────── */}
+        <TabsContent value="types">
+          <MedicineTypesTab
+            types={tenantMedicineTypes}
+            medicines={medicines}
+            rules={rules}
+            onCreateType={(input) => actions.addTenantMedicineType(input)}
+            onUpdateType={(id, patch) => actions.updateTenantMedicineType(id, patch)}
+            onDeleteType={(id) => actions.deleteTenantMedicineType(id)}
+          />
+        </TabsContent>
+
+        {/* ── 5. MOVEMENT HISTORY TAB ───────────────────────────────────────── */}
         <TabsContent value="history" className="space-y-4 mt-4">
           <div className="flex items-center justify-between">
             <div>

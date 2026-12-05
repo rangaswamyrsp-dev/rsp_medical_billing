@@ -7,7 +7,7 @@ import {
   UserCog, BarChart3, Settings, DatabaseBackup, LogOut, FileSpreadsheet,
   Layers, Percent, ShieldCheck, History, Wallet, RotateCcw, SlidersHorizontal,
   ScanBarcode, QrCode, CreditCard, ClipboardCheck, ChevronDown, ChevronUp, HelpCircle,
-  Search, PackagePlus,
+  Search,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import { logout, getUser, CAN, type Role } from "@/lib/auth";
@@ -61,7 +61,6 @@ export const NAV_GROUPS: NavGroup[] = [
     badgeBg: "bg-[#0284C7] text-white",
     items: [
       { to: "/medicines", label: "Medicines", icon: Pill, cap: "medicines", feat: "medicines", itemsLabel: true },
-      { to: "/medicines/data-entry", label: "Data Entry", icon: PackagePlus, cap: "medicines", feat: "medicines" },
       { to: "/medicine-search", label: "Medicine Search", icon: Search, cap: "medicines", feat: "medicines" },
       { to: "/inventory", label: "Inventory", icon: PackageSearch, cap: "inventory", feat: "inventory" },
       { to: "/stock-adjustments", label: "Stock Adjustment", icon: SlidersHorizontal, cap: "inventory", feat: "inventory" },

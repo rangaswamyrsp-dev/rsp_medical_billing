@@ -27,6 +27,7 @@ export type BarcodeLabelSettings = {
   showExpiry: boolean;
   showMrp: boolean;
   showPacking: boolean;
+  showGst: boolean;
   showCodeText: boolean;
   fontSize: "sm" | "md" | "lg";
   barcodeHeightMm: number;
@@ -150,9 +151,10 @@ export const DEFAULT_BARCODE_LABEL_SETTINGS: BarcodeLabelSettings = {
   showExpiry: true,
   showMrp: true,
   showPacking: true,
+  showGst: false,
   showCodeText: true,
   fontSize: "md",
-  barcodeHeightMm: 8,
+  barcodeHeightMm: 10,
 };
 
 const STORAGE_KEY = "rsp_barcode_label_settings_v1";
@@ -162,7 +164,12 @@ export function loadBarcodeSettings(): BarcodeLabelSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_BARCODE_LABEL_SETTINGS;
-    return { ...DEFAULT_BARCODE_LABEL_SETTINGS, ...JSON.parse(raw) };
+    return {
+      ...DEFAULT_BARCODE_LABEL_SETTINGS,
+      ...JSON.parse(raw),
+      // Medicine ID must always be visible and cannot be disabled
+      showCodeText: true,
+    };
   } catch {
     return DEFAULT_BARCODE_LABEL_SETTINGS;
   }
@@ -171,74 +178,174 @@ export function loadBarcodeSettings(): BarcodeLabelSettings {
 export function saveBarcodeSettings(settings: BarcodeLabelSettings): void {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...settings, showCodeText: true }),
+    );
   } catch {}
 }
 
+export type ResolvedLabelContent = {
+  storeName: string | null;
+  topMetaText: string | null;
+  medicineCode: string;
+  medicineName: string | null;
+  bottomMetaText: string | null;
+  hasTopSection: boolean;
+  hasSecondaryBottom: boolean;
+  activeLineCount: number;
+  storeFontPt: number;
+  codeFontPt: number;
+  nameFontPt: number;
+  metaFontPt: number;
+};
+
 /**
- * Builds HTML for an individual label box based on current settings and medicine details.
+ * Shared dynamic resolver for BOTH live preview and thermal print HTML.
+ * Ensures OFF elements consume zero layout space and font sizes adapt cleanly
+ * to label height and text length without overflowing or hiding the store name.
+ */
+export function resolveLabelContent(
+  m: Medicine,
+  s: BarcodeLabelSettings,
+  defaultStoreName: string,
+): ResolvedLabelContent {
+  const rawCode = (m.code || m.id || "MED0001").trim();
+  const storeRaw = (s.customStoreName.trim() || defaultStoreName || "MEDICAL STORE").toUpperCase();
+  const storeName = s.showStoreName ? storeRaw : null;
+
+  const topMetaParts: string[] = [];
+  if (s.showBatch && m.batch?.trim()) topMetaParts.push(`B:${m.batch.trim()}`);
+  if (s.showExpiry && m.expiry?.trim()) topMetaParts.push(`EXP:${m.expiry.trim()}`);
+  const topMetaText = topMetaParts.length > 0 ? topMetaParts.join(" · ") : null;
+
+  const rawMedName = (m.name || "").trim().toUpperCase();
+  const medicineName = s.showMedicineName && rawMedName ? rawMedName : null;
+
+  const botMetaParts: string[] = [];
+  if (s.showMrp && m.mrp !== undefined && m.mrp !== null) {
+    botMetaParts.push(`MRP ₹${Number(m.mrp).toFixed(2)}`);
+  }
+  if (s.showPacking && m.pack !== undefined && m.pack !== null && String(m.pack).trim()) {
+    botMetaParts.push(`PK:${String(m.pack).trim()}`);
+  }
+  if (s.showGst && m.gst !== undefined && m.gst !== null) {
+    botMetaParts.push(`GST:${Number(m.gst)}%`);
+  }
+  const bottomMetaText = botMetaParts.length > 0 ? botMetaParts.join(" · ") : null;
+
+  const hasTopSection = Boolean(storeName || topMetaText);
+  const hasSecondaryBottom = Boolean(medicineName || bottomMetaText);
+
+  // Medicine ID is ALWAYS present (minimum 1 line)
+  let activeLineCount = 1;
+  if (storeName) activeLineCount += 1;
+  if (topMetaText) activeLineCount += 1;
+  if (medicineName) activeLineCount += 1;
+  if (bottomMetaText) activeLineCount += 1;
+
+  // Base scale from user font size setting and compact label height/density
+  const fontScale = s.fontSize === "sm" ? 0.88 : s.fontSize === "lg" ? 1.12 : 1.0;
+  const heightFactor = s.heightMm <= 18 ? 0.72 : s.heightMm <= 22 ? 0.85 : s.heightMm >= 34 ? 1.15 : 1.0;
+  const densityFactor = activeLineCount >= 5 && s.heightMm <= 26 ? 0.9 : 1.0;
+  const scale = fontScale * heightFactor * densityFactor;
+
+  // Responsive shrink for very long store names so complete name stays on full width without wrapping
+  const storeLenFactor =
+    storeName && storeName.length > 28
+      ? 0.78
+      : storeName && storeName.length > 20
+        ? 0.88
+        : 1.0;
+
+  const nameLenFactor =
+    medicineName && medicineName.length > 26
+      ? 0.86
+      : medicineName && medicineName.length > 18
+        ? 0.93
+        : 1.0;
+
+  return {
+    storeName,
+    topMetaText,
+    medicineCode: rawCode,
+    medicineName,
+    bottomMetaText,
+    hasTopSection,
+    hasSecondaryBottom,
+    activeLineCount,
+    storeFontPt: +(6.6 * scale * storeLenFactor).toFixed(2),
+    codeFontPt: +(7.2 * scale).toFixed(2),
+    nameFontPt: +(6.3 * scale * nameLenFactor).toFixed(2),
+    metaFontPt: +(5.3 * scale).toFixed(2),
+  };
+}
+
+function escapeHtml(val: string): string {
+  return (val || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Builds HTML for a dynamic thermal/sheet barcode label.
+ *
+ * Sections (automatically collapsed with zero space when elements are OFF):
+ *   TOP:    Store Name (full width, centered) + optional Batch/Expiry line
+ *   MIDDLE: Large CODE128 barcode (expands to fill remaining height; encodes ONLY Medicine ID)
+ *   BOTTOM: Mandatory Medicine ID + optional Medicine Name + optional MRP/Pack/GST line
  */
 export function buildSingleLabelHtml(
   m: Medicine,
   s: BarcodeLabelSettings,
   defaultStoreName: string,
-  shopId = "T001",
+  _shopId = "T001",
 ): string {
-  const store = (s.customStoreName.trim() || defaultStoreName || "MEDICAL STORE").toUpperCase();
-  const medId = m.code || m.id || "MED0001";
-  const bHeight = s.barcodeHeightMm || 8;
+  const c = resolveLabelContent(m, s, defaultStoreName);
 
-  // Typography scaling
-  const fontClass =
-    s.fontSize === "sm" ? "font-sm" : s.fontSize === "lg" ? "font-lg" : "font-md";
+  const topHtml = c.hasTopSection
+    ? `<div class="lbl-top">
+        ${c.storeName ? `<div class="lbl-store truncate" style="font-size:${c.storeFontPt}pt">${escapeHtml(c.storeName)}</div>` : ""}
+        ${c.topMetaText ? `<div class="lbl-meta truncate" style="font-size:${c.metaFontPt}pt">${escapeHtml(c.topMetaText)}</div>` : ""}
+      </div>`
+    : "";
 
-  // Barcode / QR rendering
-  let codeGraphic = "";
+  const bottomHtml = `<div class="lbl-bottom">
+      <div class="lbl-code truncate" style="font-size:${c.codeFontPt}pt">${escapeHtml(c.medicineCode)}</div>
+      ${c.medicineName ? `<div class="lbl-name truncate" style="font-size:${c.nameFontPt}pt">${escapeHtml(c.medicineName)}</div>` : ""}
+      ${c.bottomMetaText ? `<div class="lbl-meta lbl-bot-meta truncate" style="font-size:${c.metaFontPt}pt">${escapeHtml(c.bottomMetaText)}</div>` : ""}
+    </div>`;
+
   if (s.barcodeType === "qr") {
-    // Secure QR payload containing shop ID, medicine ID, and exact batch
-    const lookupPath = `/medicine-lookup?shop=${encodeURIComponent(shopId)}&med=${encodeURIComponent(medId)}&batch=${encodeURIComponent(m.batch || "")}`;
-    const qrSrc = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&margin=2&qzone=2&data=${encodeURIComponent(lookupPath)}`;
-    codeGraphic = `
-      <div class="qr-block">
-        <div class="qr-wrap">
-          <img src="${qrSrc}" alt="QR" class="qr-img" />
+    const qrSrc = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&margin=2&qzone=2&data=${encodeURIComponent(c.medicineCode)}`;
+    return `
+      <div class="lbl-card" style="width:${s.widthMm}mm; height:${s.heightMm}mm;">
+        ${topHtml}
+        <div class="lbl-center">
+          <div class="qr-wrap"><img src="${qrSrc}" alt="QR" class="qr-img" /></div>
         </div>
-        ${s.showCodeText ? `<div class="lbl-med-id font-bold">${medId}</div>` : ""}
-      </div>
-    `;
-  } else {
-    // Crisp Code 128 SVG
-    const rects = code128Rects(medId, 240, 60);
-    codeGraphic = `
-      <div class="bc-wrap" style="height:${bHeight}mm">
-        <svg viewBox="0 0 240 60" width="100%" height="100%" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges">
+        ${bottomHtml}
+      </div>`;
+  }
+
+  // CODE128 SVG with built-in 10X quiet zones and pure white background (encodes ONLY Medicine ID)
+  const barcodeHeightPx = 64;
+  const rects = code128Rects(c.medicineCode, 260, barcodeHeightPx);
+
+  return `
+    <div class="lbl-card" style="width:${s.widthMm}mm; height:${s.heightMm}mm;">
+      ${topHtml}
+      <div class="lbl-center">
+        <svg class="lbl-barcode" viewBox="0 0 260 ${barcodeHeightPx}" preserveAspectRatio="none"
+             xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges">
           ${rects}
         </svg>
       </div>
-      ${s.showCodeText ? `<div class="bc-text">${medId}</div>` : ""}
-    `;
-  }
-
-  const metaItems: string[] = [];
-  if (s.showBatch && m.batch) metaItems.push(`B:${m.batch}`);
-  if (s.showExpiry && m.expiry) metaItems.push(`EXP:${m.expiry}`);
-  if (s.showPacking && m.pack) metaItems.push(`PK:${m.pack}`);
-
-  return `
-    <div class="lbl-card ${fontClass}" style="width:${s.widthMm}mm; height:${s.heightMm}mm;">
-      ${s.showStoreName ? `<div class="lbl-store truncate">${store}</div>` : ""}
-      ${s.showMedicineName ? `<div class="lbl-name truncate font-bold">${m.name}</div>` : ""}
-      
-      <div class="lbl-center">
-        ${codeGraphic}
-      </div>
-
-      <div class="lbl-footer">
-        ${metaItems.length > 0 ? `<div class="lbl-meta truncate">${metaItems.join(" · ")}</div>` : ""}
-        ${s.showMrp ? `<div class="lbl-mrp font-bold">MRP ₹${Number(m.mrp).toFixed(2)}</div>` : ""}
-      </div>
-    </div>
-  `;
+      ${bottomHtml}
+    </div>`;
 }
 
 /**
@@ -253,18 +360,34 @@ export function printBarcodeLabels(
   const activeItems = items.filter((it) => it.qty > 0);
   if (activeItems.length === 0) return { error: "No items selected to print (all quantities are 0)" };
 
+  const normalizedSettings: BarcodeLabelSettings = {
+    ...settings,
+    showCodeText: true,
+  };
+
   const labelsHtml = activeItems
     .flatMap(({ medicine, qty }) =>
       Array.from({ length: qty }).map(() =>
-        buildSingleLabelHtml(medicine, settings, defaultStoreName, shopId)
+        buildSingleLabelHtml(medicine, normalizedSettings, defaultStoreName, shopId)
       )
     )
     .join("\n");
 
-  const isA4 = settings.preset.startsWith("a4");
+  const isA4 = normalizedSettings.preset.startsWith("a4");
+  const isSingleRoll = !isA4 && normalizedSettings.columns === 1;
+  const pageWidthMm =
+    normalizedSettings.widthMm * normalizedSettings.columns +
+    (normalizedSettings.columns - 1) * normalizedSettings.gapMm +
+    (isSingleRoll ? 0 : normalizedSettings.marginMm * 2);
+
   const pageSizeRule = isA4
-    ? "@page { size: A4 portrait; margin: " + settings.marginMm + "mm; }"
-    : `@page { size: ${settings.widthMm * settings.columns + (settings.columns - 1) * settings.gapMm + settings.marginMm * 2}mm auto; margin: ${settings.marginMm}mm; }`;
+    ? `@page { size: A4 portrait; margin: ${normalizedSettings.marginMm}mm; }`
+    : isSingleRoll
+      ? `@page { size: ${normalizedSettings.widthMm}mm ${normalizedSettings.heightMm}mm; margin: 0mm; }`
+      : `@page { size: ${pageWidthMm}mm ${normalizedSettings.heightMm + normalizedSettings.marginMm * 2}mm; margin: ${normalizedSettings.marginMm}mm; }`;
+
+  const cardPadV = Math.max(0.5, Math.min(1.5, normalizedSettings.heightMm <= 18 ? 0.5 : (normalizedSettings.marginMm || 1)));
+  const cardPadH = Math.max(0.8, Math.min(2.0, normalizedSettings.widthMm <= 30 ? 0.8 : (normalizedSettings.marginMm || 1.2)));
 
   const fullHtml = `<!doctype html>
 <html>
@@ -286,108 +409,102 @@ export function printBarcodeLabels(
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
     }
     .grid {
-      display: grid;
-      grid-template-columns: repeat(${settings.columns}, ${settings.widthMm}mm);
-      gap: ${settings.gapMm}mm;
-      justify-content: ${settings.columns === 1 ? "flex-start" : "center"};
+      ${isSingleRoll
+        ? "display: block;"
+        : `display: grid; grid-template-columns: repeat(${normalizedSettings.columns}, ${normalizedSettings.widthMm}mm); gap: ${normalizedSettings.gapMm}mm; justify-content: center;`}
     }
     .lbl-card {
       position: relative;
       display: flex;
       flex-direction: column;
+      align-items: center;
       justify-content: space-between;
+      gap: 0.3mm;
       overflow: hidden;
-      padding: 1mm 1.5mm;
+      padding: ${cardPadV}mm ${cardPadH}mm;
       text-align: center;
       background: #fff;
       border: 1px dotted #ccc;
       page-break-inside: avoid;
       break-inside: avoid;
+      ${isSingleRoll ? "page-break-after: always; break-after: page;" : ""}
     }
+    ${isSingleRoll ? `.lbl-card:last-child { page-break-after: auto; break-after: auto; }` : ""}
     @media print {
-      .lbl-card {
-        border: ${isA4 ? "0.5px solid transparent" : "none"};
-      }
+      .lbl-card { border: ${isA4 ? "0.5px solid transparent" : "none"}; }
     }
     .truncate {
+      width: 100%;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .font-bold {
-      font-weight: 700;
-    }
-    /* Typography Presets */
-    .font-sm .lbl-store { font-size: 5.5pt; letter-spacing: 0.2px; line-height: 1.1; }
-    .font-sm .lbl-name { font-size: 6.5pt; line-height: 1.15; }
-    .font-sm .bc-text { font-size: 6pt; font-family: monospace; font-weight: 700; }
-    .font-sm .lbl-meta { font-size: 5pt; line-height: 1; }
-    .font-sm .lbl-mrp { font-size: 6pt; }
-
-    .font-md .lbl-store { font-size: 6.5pt; letter-spacing: 0.3px; line-height: 1.15; }
-    .font-md .lbl-name { font-size: 7.5pt; line-height: 1.2; }
-    .font-md .bc-text { font-size: 7pt; font-family: monospace; font-weight: 700; }
-    .font-md .lbl-meta { font-size: 5.5pt; line-height: 1.1; }
-    .font-md .lbl-mrp { font-size: 7pt; }
-
-    .font-lg .lbl-store { font-size: 7.5pt; letter-spacing: 0.4px; line-height: 1.2; }
-    .font-lg .lbl-name { font-size: 8.5pt; line-height: 1.25; }
-    .font-lg .bc-text { font-size: 8pt; font-family: monospace; font-weight: 700; }
-    .font-lg .lbl-meta { font-size: 6pt; line-height: 1.15; }
-    .font-lg .lbl-mrp { font-size: 8pt; }
-
-    .lbl-center {
+    .lbl-top, .lbl-bottom {
+      width: 100%;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      margin: 0.5mm 0;
-      flex-grow: 1;
+      flex-shrink: 0;
+      gap: 0.15mm;
     }
-    .bc-wrap {
-      width: 96%;
+    .lbl-store {
+      font-weight: 700;
+      letter-spacing: 0.25px;
+      line-height: 1.08;
+      text-transform: uppercase;
+      color: #000;
+    }
+    .lbl-meta {
+      font-weight: 500;
+      line-height: 1.08;
+      color: #222;
+    }
+    .lbl-bot-meta {
+      font-weight: 600;
+      color: #111;
+    }
+    .lbl-center {
+      width: 100%;
+      flex: 1 1 auto;
+      min-height: 4mm;
       display: flex;
       align-items: center;
       justify-content: center;
+      background: #fff;
     }
-    .bc-wrap svg {
+    .lbl-barcode {
       width: 100%;
       height: 100%;
       display: block;
     }
-    .qr-block {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 0.5mm;
+    .lbl-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      line-height: 1.08;
+      color: #000;
+    }
+    .lbl-name {
+      font-weight: 700;
+      letter-spacing: 0.15px;
+      line-height: 1.08;
+      text-transform: uppercase;
+      color: #000;
     }
     .qr-wrap {
       display: flex;
       align-items: center;
       justify-content: center;
-      background: #ffffff;
-      padding: 0.8mm;
-      border-radius: 1mm;
-      box-shadow: 0 0 0 0.5px rgba(0,0,0,0.05);
+      height: 100%;
+      background: #fff;
     }
     .qr-img {
-      width: 14mm;
-      height: 14mm;
+      height: 100%;
+      max-height: ${Math.max(6, normalizedSettings.heightMm - 8)}mm;
+      width: auto;
+      aspect-ratio: 1 / 1;
       display: block;
       image-rendering: pixelated;
-    }
-    .lbl-med-id {
-      font-size: 6.5pt;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      letter-spacing: 0.5px;
-      color: #000;
-      line-height: 1;
-    }
-    .lbl-footer {
-      display: flex;
-      flex-direction: column;
-      gap: 0.2mm;
     }
   </style>
 </head>

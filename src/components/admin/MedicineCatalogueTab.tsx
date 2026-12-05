@@ -819,11 +819,10 @@ export function MedicineCatalogueTab() {
                       <TableCell className="whitespace-nowrap">
                         {m.types ? (
                           <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium ${
-                              m.types.toLowerCase().includes("capsule")
-                                ? "bg-blue-100 text-blue-700"
-                                : "bg-purple-100 text-purple-700"
-                            }`}
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium ${m.types.toLowerCase().includes("capsule")
+                              ? "bg-blue-100 text-blue-700"
+                              : "bg-purple-100 text-purple-700"
+                              }`}
                           >
                             {m.types}
                           </span>
@@ -911,11 +910,10 @@ export function MedicineCatalogueTab() {
                       {/* 16. Listing Status */}
                       <TableCell className="whitespace-nowrap">
                         <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
-                            (m.listing_status || "Active").toLowerCase() === "active"
-                              ? "bg-emerald-50 text-emerald-700"
-                              : "bg-slate-100 text-slate-700"
-                          }`}
+                          className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${(m.listing_status || "Active").toLowerCase() === "active"
+                            ? "bg-emerald-50 text-emerald-700"
+                            : "bg-slate-100 text-slate-700"
+                            }`}
                         >
                           {m.listing_status || "Active"}
                         </span>
@@ -1018,11 +1016,10 @@ export function MedicineCatalogueTab() {
                 <button
                   key={i}
                   onClick={() => setPage(item)}
-                  className={`h-8 w-8 rounded text-xs font-semibold transition-colors ${
-                    page === item
-                      ? "bg-[#1E60F2] text-white"
-                      : "text-slate-700 hover:bg-slate-100"
-                  }`}
+                  className={`h-8 w-8 rounded text-xs font-semibold transition-colors ${page === item
+                    ? "bg-[#1E60F2] text-white"
+                    : "text-slate-700 hover:bg-slate-100"
+                    }`}
                 >
                   {item}
                 </button>

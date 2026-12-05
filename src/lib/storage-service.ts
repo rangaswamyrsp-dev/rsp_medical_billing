@@ -8,6 +8,7 @@
 
 import { supabase } from "@/lib/supabase";
 import type { Medicine } from "@/data/medicines";
+import { medicineMatchesTargetType } from "@/lib/medicine-types-service";
 
 export type StorageMode = "rack_box" | "box_wise" | "box_only" | "rack_only";
 export type CapacityMode = "items_count" | "packs" | "units" | "unlimited";
@@ -424,19 +425,25 @@ export const DEFAULT_STORAGE_SETTINGS: StorageSettings = {
 export function matchesStorageRule(med: Partial<Medicine>, rule: StorageRule): boolean {
   if (rule.status !== "active") return false;
 
-  // 1. Medicine Type Filter (OR within list)
+  // 1. Medicine Type Filter (OR within list) — uses separate medicines.type (`med.type`) cleanly
   if (rule.medicine_types && rule.medicine_types.length > 0 && !rule.medicine_types.includes("ALL")) {
-    const rawType = (med.type || med.units || "").trim().toLowerCase();
+    const rawType = (med.type || "").trim().toLowerCase();
+    const fallbackUnit = !rawType ? (med.units || "").trim().toLowerCase() : "";
+    const effectiveType = rawType || (/^\d+(\.\d+)?\s*(ml|g|gm|mg|kg|l)$/i.test(fallbackUnit) ? "" : fallbackUnit);
+
     const typeMatched = rule.medicine_types.some((target) => {
       const t = target.trim().toLowerCase();
       if (!t || t === "all") return true;
-      // If rule targets tablets, match explicit tab, but also common strip pack numbers (e.g. "10", "15", "20", "10's") or empty
+      if (effectiveType && medicineMatchesTargetType(effectiveType, target)) {
+        return true;
+      }
+      // If rule targets tablets, match common strip pack labels only when no conflicting type is set
       if (t.includes("tab") || t === "tablet") {
-        if (!rawType || /^\d+('s)?$/.test(rawType) || rawType.includes("tab") || rawType.includes("strip")) {
+        if (!effectiveType || /^\d+('s)?$/.test(effectiveType) || effectiveType.includes("tab") || effectiveType.includes("strip")) {
           return true;
         }
       }
-      return rawType === t || rawType.includes(t) || (t.includes("tab") && rawType.includes("tab"));
+      return effectiveType === t || (Boolean(effectiveType) && effectiveType.includes(t));
     });
     if (!typeMatched) return false;
   }
@@ -504,7 +511,7 @@ export function findMatchingStorageRule(
 // ── Legacy Compatibility / Default Fallback ───────────────────────────────────
 
 export function isMedicineEligibleForAutoStorage(
-  med: { type?: string; units?: string; pack?: string },
+  med: { type?: string; units?: string; pack?: number | string },
   settings: StorageSettings
 ): boolean {
   if (!settings.auto_assignment_enabled) return false;

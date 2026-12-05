@@ -813,7 +813,7 @@ export async function searchCatalogueMedicines(
       .eq("is_deleted", false)
       .eq("is_active", true)
       .or(
-        `brand_name.ilike.%${q}%,drug_composition.ilike.%${q}%,strength.ilike.%${q}%,dosage_form.ilike.%${q}%,manufacturer.ilike.%${q}%,marketing_company.ilike.%${q}%,therapeutic_class.ilike.%${q}%`
+        `brand_name.ilike.%${q}%,medicine_id.ilike.%${q}%,drug_composition.ilike.%${q}%,strength.ilike.%${q}%,dosage_form.ilike.%${q}%,manufacturer.ilike.%${q}%,marketing_company.ilike.%${q}%,company_name.ilike.%${q}%,pack_size.ilike.%${q}%,pack_unit.ilike.%${q}%,therapeutic_class.ilike.%${q}%`
       )
       .limit(limit);
 
@@ -831,6 +831,7 @@ export async function searchCatalogueMedicines(
     .filter(
       (m) =>
         m.brand_name.toLowerCase().includes(lower) ||
+        (m.medicine_id && m.medicine_id.toLowerCase().includes(lower)) ||
         (m.drug_composition && m.drug_composition.toLowerCase().includes(lower)) ||
         (m.strength && m.strength.toLowerCase().includes(lower)) ||
         (m.dosage_form && m.dosage_form.toLowerCase().includes(lower)) ||

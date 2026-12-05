@@ -19,14 +19,22 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   Plus, Search, Trash2, Pencil, FileSpreadsheet, Pill, Camera, Download, Layers,
-  Boxes, AlertTriangle, Clock, ArrowUpDown, MoreHorizontal, MapPin, RotateCcw,
+  Boxes, AlertTriangle, Clock, ArrowUpDown, MoreHorizontal, MapPin, RotateCcw, Settings,
 } from "lucide-react";
 import { actions, useStore } from "@/lib/store";
 import { useTenant } from "@/lib/tenant";
+import { getUser } from "@/lib/auth";
 import type { Medicine } from "@/data/medicines";
-import { normalizeMedName } from "@/lib/medicines-supabase";
 import {
-  resolveSmartStorageLocation,
+  DEFAULT_DATA_ENTRY_SETTINGS,
+  fetchShopDataEntrySettings,
+  type ShopDataEntrySettings,
+} from "@/lib/data-entry-supabase";
+import { MedicineDataEntrySettingsModal } from "@/components/medicines/MedicineDataEntrySettingsModal";
+import { MedicineMasterCatalogueEntry } from "@/components/medicines/MedicineMasterCatalogueEntry";
+import { normalizeMedName, sb_searchMedicines } from "@/lib/medicines-supabase";
+import { filterSearchMedicines } from "@/lib/barcode-scanner";
+import {
   formatStorageLocation,
   findMatchingStorageRule,
   isRackRequired,
@@ -36,6 +44,8 @@ import { MedicineImportModal } from "@/components/app/MedicineImportModal";
 import { exportInventoryToExcel } from "@/lib/inventory-excel";
 import {
   parsePackInfo,
+  parseNumericPack,
+  isValidNumericPackInput,
   calculateStock,
   calculateUnitMrp,
   calculateUnitPurchaseRate,
@@ -54,14 +64,15 @@ const EMPTY: Omit<Medicine, "id"> = {
   company: "",
   supplier: "",
   supplierId: "",
-  type: "Tablet",
+  type: "",
+  category: "Branded",
   hsn: "",
-  pack: "10's",
+  pack: undefined,
   batch: "",
   mrp: 0,
   gst: 5,
   stock: 0,
-  units: "Tablet",
+  units: "",
   old_rate: 0,
   new_rate: 0,
   expiry: "",
@@ -74,52 +85,48 @@ function MedicinesPage() {
   const meds = useStore((s) => s.medicines);
   const suppliers = useStore((s) => s.suppliers);
   const storageRules = useStore((s) => s.storageRules) || [];
+  const tenantMedicineTypes = useStore((s) => s.tenantMedicineTypes || []);
   const tenant = useTenant();
+  const currentUser = getUser();
 
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importTab, setImportTab] = useState<"photo" | "excel">("photo");
   const [editing, setEditing] = useState<Medicine | null>(null);
-  const [assigningStorage, setAssigningStorage] = useState(false);
+  const [entrySettings, setEntrySettings] = useState<ShopDataEntrySettings>(DEFAULT_DATA_ENTRY_SETTINGS);
+  const [entrySettingsOpen, setEntrySettingsOpen] = useState(false);
 
-  const unassignedCount = useMemo(() => {
-    return meds.filter((m) => !m.rack && (!m.box_no || m.box_no === "Branded" || m.box_no === "Generic")).length;
-  }, [meds]);
-
-  const handleAutoAssignAll = async () => {
-    // direct execution without blocking native alert dialog
-    setAssigningStorage(true);
-    try {
-      const { count, error } = await actions.autoAssignAllUnassignedMedicines();
-      if (error) {
-        toast.error(`Auto-assignment error: ${error}`);
-      } else {
-        toast.success(`Successfully assigned Rack & Box locations to ${count} medicines!`);
-      }
-    } finally {
-      setAssigningStorage(false);
-    }
-  };
-
-  const handleAssignSingleMed = async (med: Medicine) => {
-    const rules = useStore.getState().storageRules || [];
-    const settings = useStore.getState().storageSettings;
-    const resolved = resolveSmartStorageLocation(med, rules, meds, settings);
-    if (!resolved || (!resolved.rack && !resolved.box_no)) {
-      return toast.error("No free box or rack available. Check your Rack Management rules.");
-    }
-    const { error } = await actions.updateMedicine(med.id, {
-      rack: resolved.rack || "",
-      box_no: resolved.box_no || "",
+  useEffect(() => {
+    if (!tenant?.id) return;
+    let active = true;
+    fetchShopDataEntrySettings(tenant.id).then((loaded) => {
+      if (active) setEntrySettings(loaded);
     });
-    if (error) {
-      toast.error(`Failed to assign: ${error}`);
-    } else {
-      const locStr = formatStorageLocation({ rack: resolved.rack, box_no: resolved.box_no });
-      toast.success(`Assigned ${med.name} to location ${locStr}`);
-    }
-  };
+    return () => {
+      active = false;
+    };
+  }, [tenant?.id]);
+
+  // Debounced Supabase fallback search for large inventories or exact Medicine IDs
+  useEffect(() => {
+    const raw = query.trim();
+    if (raw.length < 2 || !tenant?.id) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const { medicines: remoteMeds } = await sb_searchMedicines(tenant.id, raw);
+        if (active && remoteMeds && remoteMeds.length > 0) {
+          actions.mergeMedicines(remoteMeds);
+        }
+      } catch { }
+    }, 280);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query, tenant?.id]);
+
   const [form, setForm] = useState<Omit<Medicine, "id">>(EMPTY);
 
   // Filters state
@@ -153,6 +160,7 @@ function MedicinesPage() {
     actions.syncMedicines();
     actions.syncSuppliers();
     actions.syncPurchases();
+    actions.syncTenantMedicineTypes();
 
     const handleOpenImport = (e: any) => {
       const tab = e?.detail?.tab === "excel" ? "excel" : "photo";
@@ -169,8 +177,18 @@ function MedicinesPage() {
   }, [meds]);
 
   const distinctTypes = useMemo(() => {
-    return Array.from(new Set(meds.map((m) => m.type || "Tablet").filter(Boolean) as string[])).sort();
-  }, [meds]);
+    const map = new Map<string, string>();
+    tenantMedicineTypes
+      .filter((t) => t.is_active)
+      .forEach((t) => map.set(t.name.trim().toLowerCase(), t.name.trim()));
+    meds.forEach((m) => {
+      const t = (m.type || "").trim();
+      if (t && !map.has(t.toLowerCase())) {
+        map.set(t.toLowerCase(), t);
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [meds, tenantMedicineTypes]);
 
   const distinctCategories = useMemo(() => {
     return Array.from(new Set(meds.map((m) => m.category || m.generic).filter(Boolean) as string[])).sort();
@@ -183,8 +201,8 @@ function MedicinesPage() {
   const distinctUnits = useMemo(() => {
     const set = new Set<string>();
     meds.forEach((m) => {
-      const info = parsePackInfo(m);
-      if (info.unitLabel) set.add(info.unitLabel);
+      const u = (m.units || "").trim();
+      if (u) set.add(u);
     });
     return Array.from(set).sort();
   }, [meds]);
@@ -213,7 +231,6 @@ function MedicinesPage() {
 
   // Filtered & Sorted medicines
   const filtered = useMemo(() => {
-    const q = query.toLowerCase().trim();
     const now = new Date();
     const todayStr = now.toISOString().slice(0, 10);
     const yesterdayDate = new Date(Date.now() - 86400000);
@@ -221,38 +238,20 @@ function MedicinesPage() {
     const last7Date = new Date(Date.now() - 7 * 86400000);
     const last7Str = last7Date.toISOString().slice(0, 10);
 
-    return meds
+    const baseList = query.trim()
+      ? filterSearchMedicines(meds, query, { includeExtraFields: true })
+      : meds;
+
+    return baseList
       .filter((m) => {
-        // Search query
-        if (q) {
-          const normQ = normalizeMedName(q);
-          const match = [
-            m.name,
-            m.generic ?? "",
-            m.batch,
-            m.company ?? "",
-            m.supplier ?? "",
-            m.box_no ?? "",
-            m.hsn ?? "",
-            m.id,
-            m.code ?? "",
-            m.type ?? "",
-          ].some((v) => {
-            const vLower = v.toLowerCase();
-            if (vLower.includes(q)) return true;
-            if (normQ && normalizeMedName(v).includes(normQ)) return true;
-            return false;
-          });
-          if (!match) return false;
-        }
 
         // Supplier filter
         if (supplierFilter !== "all" && (m.supplier || "").toLowerCase() !== supplierFilter.toLowerCase()) {
           return false;
         }
 
-        // Type filter
-        if (typeFilter !== "all" && (m.type || "Tablet").toLowerCase() !== typeFilter.toLowerCase()) {
+        // Type filter (strictly matches saved medicine_type, never units)
+        if (typeFilter !== "all" && (m.type || "").trim().toLowerCase() !== typeFilter.toLowerCase()) {
           return false;
         }
 
@@ -267,10 +266,9 @@ function MedicinesPage() {
           return false;
         }
 
-        // Unit filter
+        // Unit filter (strictly compares medicines.units — never falls back to type)
         if (unitFilter !== "all") {
-          const pInfo = parsePackInfo(m);
-          if (pInfo.unitLabel.toLowerCase() !== unitFilter.toLowerCase()) return false;
+          if ((m.units || "").trim().toLowerCase() !== unitFilter.toLowerCase()) return false;
         }
 
         // Stock Status
@@ -376,7 +374,13 @@ function MedicinesPage() {
 
   const openEdit = (m: Medicine) => {
     setEditing(m);
-    setForm(m);
+    setForm({
+      ...m,
+      type: m.type ?? "",
+      units: m.units ?? "",
+      pack: parseNumericPack(m.pack, { allowLegacyCompound: true }),
+      category: m.category || "Branded",
+    });
     const info = parsePackInfo(m);
     if (info.packSize > 1) {
       setQtyPacks(Math.floor(m.stock / info.packSize));
@@ -465,6 +469,11 @@ function MedicinesPage() {
       return;
     }
 
+    if (!isValidNumericPackInput(form.pack)) {
+      toast.error("Pack must be a positive number only (e.g. 1, 10, 20, 100).");
+      return;
+    }
+
     if (saving) return;
     setSaving(true);
 
@@ -476,6 +485,10 @@ function MedicinesPage() {
       );
       const profit = Math.max(0, numMrp - purchaseRate);
 
+      const cleanType = form.type?.trim();
+      const cleanUnits = form.units?.trim();
+      const parsedPack = parseNumericPack(form.pack);
+
       const payload: Omit<Medicine, "id"> = {
         ...form,
         name: trimmedName,
@@ -483,10 +496,12 @@ function MedicinesPage() {
         expiry: trimmedExpiry,
         mrp: numMrp,
         stock: calculatedStock, // Authoritative Base Units Stock!
-        units: packInfo.unitLabel,
-        pack: form.pack || packInfo.rawPack,
-        supplier: matchedSup ? matchedSup.name : form.supplier?.trim() || undefined,
-        supplierId: matchedSup ? matchedSup.id : form.supplierId || undefined,
+        type: cleanType || (editing ? editing.type : undefined),
+        units: cleanUnits || (editing ? editing.units : undefined),
+        pack: parsedPack ?? (editing ? editing.pack : undefined),
+        category: form.category || (editing ? editing.category : "Branded"),
+        supplier: matchedSup ? matchedSup.name : form.supplier?.trim() || (editing ? editing.supplier : undefined),
+        supplierId: matchedSup ? matchedSup.id : form.supplierId || (editing ? editing.supplierId : undefined),
         cost: purchaseRate,
         new_rate: purchaseRate,
         profit,
@@ -501,6 +516,10 @@ function MedicinesPage() {
         ) {
           payload.old_rate = editing.new_rate;
         }
+        if (editing.storageLocked || editing.storageStatus === "locked") {
+          delete payload.rack;
+          delete payload.box_no;
+        }
         const res = await actions.updateMedicine(editing.id, payload);
         if (res?.error) {
           toast.error(`Database update error: ${res.error}`);
@@ -509,7 +528,7 @@ function MedicinesPage() {
           setOpen(false);
         }
       } else {
-        const res = await actions.addMedicine(payload);
+        const res = await actions.addMedicine(payload, undefined, { skipAutoStorage: true });
         if (res?.error) {
           toast.error(`Database error: ${res.error}`);
         } else {
@@ -565,18 +584,6 @@ function MedicinesPage() {
           >
             <Camera className="h-4 w-4 text-muted-foreground" /> Add from Photo
           </Button>
-          {unassignedCount > 0 && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleAutoAssignAll}
-              disabled={assigningStorage}
-              className="gap-1.5 h-9 rounded-lg text-xs font-semibold bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200 shadow-2xs"
-            >
-              <Boxes className={`h-4 w-4 text-amber-600 ${assigningStorage ? "animate-spin" : ""}`} />
-              {assigningStorage ? "Assigning Boxes..." : `Auto-Assign Boxes (${unassignedCount})`}
-            </Button>
-          )}
           <Button
             variant="outline"
             size="sm"
@@ -596,6 +603,17 @@ function MedicinesPage() {
             <Plus className="h-4 w-4" /> Add Medicine
           </Button>
           <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            onClick={() => setEntrySettingsOpen(true)}
+            className="h-9 w-9 rounded-lg border-border text-muted-foreground hover:text-foreground"
+            title="Medicine Entry Field Settings"
+            aria-label="Medicine Entry Field Settings"
+          >
+            <Settings className="h-4 w-4" />
+          </Button>
+          <Button
             variant="ghost"
             size="icon"
             onClick={handleDownloadInventory}
@@ -607,64 +625,14 @@ function MedicinesPage() {
         </div>
       </div>
 
-      {/* ── Compact Filter Toolbar (Search + Medicine Type + Added Date) ── */}
-      <Card className="p-3 border shadow-2xs">
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Search Bar */}
-          <div className="relative flex-1 min-w-[220px]">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-            <Input
-              className="pl-9 h-8.5 text-xs rounded-lg bg-background"
-              placeholder="Search by name, composition, batch, supplier, MFR..."
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-
-          {/* Medicine Type */}
-          <div className="w-full sm:w-44">
-            <Select value={typeFilter} onValueChange={setTypeFilter}>
-              <SelectTrigger className="h-8.5 text-xs">
-                <SelectValue placeholder="All Medicine Types" />
-              </SelectTrigger>
-              <SelectContent className="max-h-60">
-                <SelectItem value="all">All Medicine Types</SelectItem>
-                {distinctTypes.map((t) => (
-                  <SelectItem key={t} value={t}>
-                    {t}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          {/* Added Date */}
-          <div className="w-full sm:w-40">
-            <Select value={dateFilter} onValueChange={setDateFilter}>
-              <SelectTrigger className="h-8.5 text-xs">
-                <SelectValue placeholder="All Added Dates" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Added Dates</SelectItem>
-                <SelectItem value="today">Today Added</SelectItem>
-                <SelectItem value="yesterday">Yesterday Added</SelectItem>
-                <SelectItem value="last7">Last 7 Days</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          {hasActiveFilters && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={resetFilters}
-              className="h-8.5 px-2.5 text-xs gap-1.5 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
-            >
-              <RotateCcw className="h-3 w-3" /> Clear
-            </Button>
-          )}
-        </div>
-      </Card>
+      {/* ── Medicine Catalogue Search Bar + Selected Medicine Entry Form ── */}
+      <MedicineMasterCatalogueEntry
+        tenantId={tenant?.id || ""}
+        actor={currentUser ? { id: currentUser.id, name: currentUser.name } : undefined}
+        settings={entrySettings}
+        suppliers={suppliers}
+        existingMedicines={meds}
+      />
 
       {/* ── 4 Key Metric Stat Cards ── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -721,6 +689,65 @@ function MedicinesPage() {
         </Card>
       </div>
 
+      {/* ── Compact Filter Toolbar (Search + Medicine Type + Added Date) ── */}
+      <Card className="p-3 border shadow-2xs">
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Search Bar */}
+          <div className="relative flex-1 min-w-[220px]">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+            <Input
+              className="pl-9 h-8.5 text-xs rounded-lg bg-background"
+              placeholder="Search by Medicine ID (ACA0002), name, composition, batch, supplier, MFR..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+
+          {/* Medicine Type */}
+          <div className="w-full sm:w-44">
+            <Select value={typeFilter} onValueChange={setTypeFilter}>
+              <SelectTrigger className="h-8.5 text-xs">
+                <SelectValue placeholder="All Medicine Types" />
+              </SelectTrigger>
+              <SelectContent className="max-h-60">
+                <SelectItem value="all">All Medicine Types</SelectItem>
+                {distinctTypes.map((t) => (
+                  <SelectItem key={t} value={t}>
+                    {t}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          {/* Added Date */}
+          <div className="w-full sm:w-40">
+            <Select value={dateFilter} onValueChange={setDateFilter}>
+              <SelectTrigger className="h-8.5 text-xs">
+                <SelectValue placeholder="All Added Dates" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Added Dates</SelectItem>
+                <SelectItem value="today">Today Added</SelectItem>
+                <SelectItem value="yesterday">Yesterday Added</SelectItem>
+                <SelectItem value="last7">Last 7 Days</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {hasActiveFilters && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={resetFilters}
+              className="h-8.5 px-2.5 text-xs gap-1.5 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
+            >
+              <RotateCcw className="h-3 w-3" /> Clear
+            </Button>
+          )}
+        </div>
+      </Card>
+
       {/* ── Medicine Master Table (Separate Stock & Unit Columns) ── */}
       <Card className="border shadow-2xs overflow-hidden">
         <div className="overflow-x-auto">
@@ -747,9 +774,11 @@ function MedicinesPage() {
                 </TableHead>
                 <TableHead className="min-w-[140px] px-3">Supplier</TableHead>
                 <TableHead className="w-24 px-3">MFR</TableHead>
-                <TableHead className="w-20 px-3">Type</TableHead>
+                <TableHead className="w-28 px-3">Type</TableHead>
+                <TableHead className="w-24 px-3">Unit</TableHead>
+                <TableHead className="w-24 px-3">Category</TableHead>
                 <TableHead className="w-20 px-3">HSN</TableHead>
-                <TableHead className="w-24 px-3">Pack</TableHead>
+                <TableHead className="w-20 px-3">Pack</TableHead>
                 <TableHead className="min-w-[110px] px-3">Batch</TableHead>
                 <TableHead className="w-24 px-3">Expiry</TableHead>
                 <TableHead
@@ -775,8 +804,6 @@ function MedicinesPage() {
                   </div>
                 </TableHead>
 
-                {/* ── SEPARATE UNIT COLUMN (UNIT LABEL ONLY) ── */}
-                <TableHead className="w-20 px-3">Unit</TableHead>
                 <TableHead className="w-28 px-3 text-center">Location</TableHead>
 
                 <TableHead className="w-14 px-3 text-center">Actions</TableHead>
@@ -809,7 +836,7 @@ function MedicinesPage() {
 
                     {/* ID */}
                     <TableCell className="font-mono text-[11px] text-muted-foreground px-3 py-2.5">
-                      {m.code || `M${m.id.replace(/[^0-9]/g, "").slice(0, 4) || m.id.slice(0, 5)}`}
+                      {m.code ?? m.id}
                     </TableCell>
 
                     {/* Medicine Name */}
@@ -832,9 +859,25 @@ function MedicinesPage() {
                       {m.company || "—"}
                     </TableCell>
 
-                    {/* Type */}
-                    <TableCell className="px-3 py-2.5 text-xs text-muted-foreground">
-                      {m.type || "Tablet"}
+                    {/* Type (strictly m.type — never displays units) */}
+                    <TableCell className="px-3 py-2.5 text-xs">
+                      {m.type ? (
+                        <Badge variant="outline" className="text-[11px] font-medium whitespace-nowrap">
+                          {m.type}
+                        </Badge>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </TableCell>
+
+                    {/* Unit (m.units — never falls back to m.type) */}
+                    <TableCell className="px-3 py-2.5 text-xs text-muted-foreground font-medium whitespace-nowrap">
+                      {m.units?.trim() || "—"}
+                    </TableCell>
+
+                    {/* Category (Branded / Generic / Local) */}
+                    <TableCell className="px-3 py-2.5 text-xs font-medium whitespace-nowrap">
+                      {m.category || "Branded"}
                     </TableCell>
 
                     {/* HSN */}
@@ -842,9 +885,9 @@ function MedicinesPage() {
                       {m.hsn || "—"}
                     </TableCell>
 
-                    {/* Pack */}
+                    {/* Pack (numeric values only) */}
                     <TableCell className="px-3 py-2.5 font-mono text-xs">
-                      {m.pack || "—"}
+                      {m.pack !== undefined && m.pack !== null ? m.pack : "—"}
                     </TableCell>
 
                     {/* Batch */}
@@ -899,27 +942,20 @@ function MedicinesPage() {
                       </span>
                     </TableCell>
 
-                    {/* ── UNIT (UNIT LABEL ONLY) ── */}
-                    <TableCell className="px-3 py-2.5 text-xs text-foreground font-medium">
-                      {info.unitLabel}
-                    </TableCell>
-
                     {/* Rack + Box No. */}
                     <TableCell className="px-3 py-2.5 text-center">
-                      {(m.rack || (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic")) ? (
+                      {(m.rack || (m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic" && m.box_no !== "Local")) ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                           <MapPin className="h-3 w-3 text-blue-500 shrink-0" />
                           {formatStorageLocation(m, undefined, storageRules)}
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleAssignSingleMed(m)}
-                          className="text-muted-foreground/60 hover:text-primary text-[11px] font-medium hover:underline inline-flex items-center gap-1"
-                          title="Click to auto-assign a Box No."
+                        <span
+                          className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-muted/60 text-muted-foreground border border-border"
+                          title="Assign rack or box from Rack Management"
                         >
-                          <Plus className="h-3 w-3" /> Assign Box
-                        </button>
+                          Unassigned
+                        </span>
                       )}
                     </TableCell>
 
@@ -949,7 +985,7 @@ function MedicinesPage() {
               })}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={16} className="text-center py-12 text-muted-foreground">
+                  <TableCell colSpan={18} className="text-center py-12 text-muted-foreground">
                     No medicines match the selected filters or search query.
                   </TableCell>
                 </TableRow>
@@ -1048,6 +1084,7 @@ function MedicinesPage() {
                   <SelectContent>
                     <SelectItem value="Branded">Branded</SelectItem>
                     <SelectItem value="Generic">Generic</SelectItem>
+                    <SelectItem value="Local">Local</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1055,26 +1092,43 @@ function MedicinesPage() {
               <div className="space-y-1.5">
                 <Label className="text-xs font-semibold">Type</Label>
                 <Input
-                  value={form.type ?? "Tablet"}
+                  value={form.type ?? ""}
+                  list="medicines-target-types-list"
                   onChange={(e) => setForm({ ...form, type: e.target.value })}
-                  placeholder="Tablet / Syrup / Capsule"
+                  placeholder="Tablet / Syrup / Drops / Powder"
                   className="h-8 text-xs"
+                />
+                <datalist id="medicines-target-types-list">
+                  {distinctTypes.map((tName) => (
+                    <option key={tName} value={tName} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-semibold">Pack</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  inputMode="numeric"
+                  value={form.pack ?? ""}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/[^0-9]/g, "");
+                    const parsed = digits ? parseInt(digits, 10) : undefined;
+                    setForm({ ...form, pack: parsed && parsed > 0 ? parsed : undefined });
+                  }}
+                  placeholder="1, 10, 20, 100"
+                  className="h-8 text-xs font-mono"
                 />
               </div>
 
-              <Field
-                label="Pack Configuration *"
-                value={form.pack ?? "10's"}
-                onChange={(v) => setForm({ ...form, pack: v })}
-                placeholder="e.g. 10x10, 10's, 100ml"
-              />
-
               <div className="space-y-1.5">
-                <Label className="text-xs font-semibold">Base Selling Unit</Label>
+                <Label className="text-xs font-semibold">Unit</Label>
                 <Input
-                  value={form.units ?? packInfo.unitLabel}
+                  value={form.units ?? ""}
                   onChange={(e) => setForm({ ...form, units: e.target.value })}
-                  placeholder="Tablet / ml / Capsule"
+                  placeholder="500mg / 15g / 10ml / 100ml / 1L"
                   className="h-8 text-xs font-medium"
                 />
               </div>
@@ -1103,27 +1157,40 @@ function MedicinesPage() {
               />
             </div>
 
-            {/* Location: Mode-aware Rack / Box No. */}
+            {/* Location: Optional Rack / Box No. (Locked if permanently assigned in Rack Management) */}
             {(() => {
+              const isStorageLocked = Boolean(editing?.storageLocked || editing?.storageStatus === "locked");
               const activeRule = findMatchingStorageRule(form, storageRules).rule;
               const mode = activeRule?.storage_mode;
               const showRack = !activeRule || isRackRequired(mode);
               const showBox = !activeRule || isBoxRequired(mode);
 
+              if (isStorageLocked) {
+                return (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/70 dark:bg-amber-950/30 dark:border-amber-900 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+                    <span>
+                      <strong>Storage Locked:</strong>{" "}
+                      <span className="font-mono">{formatStorageLocation(form, undefined, storageRules)}</span>
+                    </span>
+                    <span className="text-[11px] opacity-80">Reassign only in Rack Management</span>
+                  </div>
+                );
+              }
+
               if (showRack && showBox) {
                 return (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <Field
-                      label="Rack / Shelf"
+                      label="Rack No. (Optional)"
                       value={form.rack ?? ""}
                       onChange={(v) => setForm({ ...form, rack: v })}
-                      placeholder="e.g. Rack A, R1"
+                      placeholder="Optional — assign in Rack Management"
                     />
                     <Field
-                      label="Box No."
-                      value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" ? form.box_no : ""}
+                      label="Box No. (Optional)"
+                      value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" && form.box_no !== "Local" ? form.box_no : ""}
                       onChange={(v) => setForm({ ...form, box_no: v })}
-                      placeholder="e.g. B-001 or Box-1"
+                      placeholder="Optional — e.g. Box-1"
                     />
                   </div>
                 );
@@ -1132,10 +1199,10 @@ function MedicinesPage() {
               if (showBox) {
                 return (
                   <Field
-                    label="Box No. (Box Only Mode)"
-                    value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" ? form.box_no : ""}
+                    label="Box No. (Optional · Box Only Mode)"
+                    value={form.box_no && form.box_no !== "Branded" && form.box_no !== "Generic" && form.box_no !== "Local" ? form.box_no : ""}
                     onChange={(v) => setForm({ ...form, box_no: v, rack: "" })}
-                    placeholder="e.g. B-001 or Box-21"
+                    placeholder="Optional — e.g. Box-1"
                   />
                 );
               }
@@ -1143,10 +1210,10 @@ function MedicinesPage() {
               if (showRack) {
                 return (
                   <Field
-                    label="Rack / Shelf (Rack Only Mode)"
+                    label="Rack No. (Optional · Rack Only Mode)"
                     value={form.rack ?? ""}
                     onChange={(v) => setForm({ ...form, rack: v, box_no: "" })}
-                    placeholder="e.g. R-SYR01"
+                    placeholder="Optional — e.g. 1"
                   />
                 );
               }
@@ -1337,6 +1404,14 @@ function MedicinesPage() {
         onOpenChange={setImportOpen}
         defaultTab={importTab}
         onSuccess={() => actions.syncMedicines()}
+      />
+
+      <MedicineDataEntrySettingsModal
+        open={entrySettingsOpen}
+        onOpenChange={setEntrySettingsOpen}
+        tenantId={tenant?.id || ""}
+        settings={entrySettings}
+        onSettingsUpdated={setEntrySettings}
       />
     </div>
   );

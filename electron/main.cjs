@@ -1,5 +1,5 @@
 // RSP MediBill — Desktop Application Main Process
-const { app, BrowserWindow, Menu, shell, ipcMain, safeStorage } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, shell, ipcMain, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -7,9 +7,230 @@ const net = require('net');
 const { spawn } = require('child_process');
 
 let mainWindow = null;
+let liveOrderView = null;
+let liveOrderAttached = false;
+let liveOrderLastBounds = { x: 0, y: 0, width: 0, height: 0 };
+let liveOrderLastLoadFailed = false;
+let liveOrderState = {
+  status: 'idle',
+  url: 'https://liveorder.in/',
+  title: 'Live Order',
+  canGoBack: false,
+  canGoForward: false,
+  errorCode: undefined,
+  errorDescription: undefined,
+};
 let serverProcess = null;
 let currentServerUrl = null;
 const isDev = !app.isPackaged && process.env.NODE_ENV !== 'production';
+const LIVE_ORDER_URL = 'https://liveorder.in/';
+const LIVE_ORDER_PARTITION = 'persist:liveorder';
+
+function isSafeLiveOrderUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function getNavFlags(wc) {
+  try {
+    if (wc.navigationHistory) {
+      return {
+        canGoBack: Boolean(wc.navigationHistory.canGoBack()),
+        canGoForward: Boolean(wc.navigationHistory.canGoForward()),
+      };
+    }
+    return {
+      canGoBack: typeof wc.canGoBack === 'function' ? wc.canGoBack() : false,
+      canGoForward: typeof wc.canGoForward === 'function' ? wc.canGoForward() : false,
+    };
+  } catch {
+    return { canGoBack: false, canGoForward: false };
+  }
+}
+
+function updateLiveOrderState(patch) {
+  liveOrderState = { ...liveOrderState, ...patch };
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('live-order-state', liveOrderState);
+    } catch (_) {}
+  }
+}
+
+function normalizeBounds(bounds) {
+  if (!bounds || typeof bounds !== 'object') return null;
+  const x = Math.max(0, Math.round(Number(bounds.x) || 0));
+  const y = Math.max(0, Math.round(Number(bounds.y) || 0));
+  const width = Math.max(0, Math.round(Number(bounds.width) || 0));
+  const height = Math.max(0, Math.round(Number(bounds.height) || 0));
+  return { x, y, width, height };
+}
+
+function ensureLiveOrderView() {
+  if (liveOrderView && liveOrderView.webContents && !liveOrderView.webContents.isDestroyed()) {
+    return liveOrderView;
+  }
+
+  liveOrderView = new WebContentsView({
+    webPreferences: {
+      partition: LIVE_ORDER_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
+  });
+
+  liveOrderView.setBackgroundColor('#ffffff');
+  const wc = liveOrderView.webContents;
+
+  wc.on('will-navigate', (event, navUrl) => {
+    if (!isSafeLiveOrderUrl(navUrl)) {
+      logMessage('[LiveOrder] Blocked unsafe navigation protocol: ' + navUrl);
+      event.preventDefault();
+    }
+  });
+
+  wc.setWindowOpenHandler(({ url }) => {
+    if (isSafeLiveOrderUrl(url)) {
+      logMessage('[LiveOrder] Keeping popup URL inside WebContentsView: ' + url);
+      wc.loadURL(url).catch((err) => logMessage('[LiveOrder] Popup loadURL error: ' + err.message));
+    } else {
+      logMessage('[LiveOrder] Blocked unsafe popup URL: ' + url);
+    }
+    return { action: 'deny' };
+  });
+
+  wc.on('did-start-loading', () => {
+    liveOrderLastLoadFailed = false;
+    updateLiveOrderState({
+      status: 'loading',
+      errorCode: undefined,
+      errorDescription: undefined,
+      ...getNavFlags(wc),
+    });
+  });
+
+  wc.on('did-start-navigation', (_event, navUrl, _isInPlace, isMainFrame) => {
+    if (isMainFrame && navUrl && isSafeLiveOrderUrl(navUrl)) {
+      updateLiveOrderState({
+        url: navUrl,
+        ...getNavFlags(wc),
+      });
+    }
+  });
+
+  wc.on('did-navigate', (_event, navUrl) => {
+    updateLiveOrderState({
+      url: navUrl || liveOrderState.url,
+      ...getNavFlags(wc),
+    });
+  });
+
+  wc.on('did-navigate-in-page', (_event, navUrl) => {
+    updateLiveOrderState({
+      url: navUrl || liveOrderState.url,
+      ...getNavFlags(wc),
+    });
+  });
+
+  wc.on('page-title-updated', (_event, title) => {
+    updateLiveOrderState({ title: title || 'Live Order' });
+  });
+
+  wc.on('did-finish-load', () => {
+    if (liveOrderLastLoadFailed) return;
+    updateLiveOrderState({
+      status: 'ready',
+      url: wc.getURL() || liveOrderState.url,
+      title: wc.getTitle() || liveOrderState.title,
+      errorCode: undefined,
+      errorDescription: undefined,
+      ...getNavFlags(wc),
+    });
+  });
+
+  wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return; // Ignore subframes and benign ERR_ABORTED
+    liveOrderLastLoadFailed = true;
+    logMessage('[LiveOrder] did-fail-load [' + errorCode + '] ' + errorDescription + ' on ' + validatedURL);
+    detachLiveOrderView();
+    updateLiveOrderState({
+      status: 'error',
+      url: validatedURL || liveOrderState.url,
+      errorCode,
+      errorDescription: errorDescription || 'Failed to load Live Order.',
+      ...getNavFlags(wc),
+    });
+  });
+
+  wc.on('render-process-gone', (_event, details) => {
+    liveOrderLastLoadFailed = true;
+    logMessage('[LiveOrder] Renderer process gone: ' + JSON.stringify(details));
+    detachLiveOrderView();
+    updateLiveOrderState({
+      status: 'error',
+      errorDescription: 'Live Order page process closed unexpectedly (' + (details?.reason || 'unknown') + ').',
+    });
+  });
+
+  return liveOrderView;
+}
+
+function attachLiveOrderView(bounds) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const view = ensureLiveOrderView();
+  const clean = normalizeBounds(bounds);
+  if (!clean || clean.width < 10 || clean.height < 10) {
+    detachLiveOrderView();
+    return;
+  }
+
+  liveOrderLastBounds = clean;
+  if (!liveOrderAttached) {
+    try {
+      mainWindow.contentView.addChildView(view);
+      liveOrderAttached = true;
+    } catch (err) {
+      logMessage('[LiveOrder] addChildView error: ' + err.message);
+    }
+  }
+  try {
+    view.setBounds(clean);
+    view.setVisible(true);
+  } catch (err) {
+    logMessage('[LiveOrder] setBounds error: ' + err.message);
+  }
+}
+
+function detachLiveOrderView() {
+  if (!liveOrderView) {
+    liveOrderAttached = false;
+    return;
+  }
+  try {
+    liveOrderView.setVisible(false);
+    if (liveOrderAttached && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.contentView.removeChildView(liveOrderView);
+    }
+  } catch (_) {}
+  liveOrderAttached = false;
+}
+
+function destroyLiveOrderView() {
+  detachLiveOrderView();
+  if (liveOrderView && liveOrderView.webContents && !liveOrderView.webContents.isDestroyed()) {
+    try {
+      liveOrderView.webContents.close({ waitForBeforeUnload: false });
+    } catch (_) {}
+  }
+  liveOrderView = null;
+}
 
 // In-memory ring buffer for recent server logs (for diagnostic reporting)
 const recentLogs = [];
@@ -307,6 +528,7 @@ async function createWindow() {
 
   mainWindow.on('closed', () => {
     logMessage('BrowserWindow closed');
+    destroyLiveOrderView();
     mainWindow = null;
   });
 
@@ -473,6 +695,102 @@ ipcMain.on('open-external', (_event, url) => {
   if (url && typeof url === 'string') {
     shell.openExternal(url);
   }
+});
+
+// --- Embedded Live Order (WebContentsView) IPC Handlers ---
+ipcMain.handle('live-order-open', async (_event, bounds) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return liveOrderState;
+  const view = ensureLiveOrderView();
+  const wc = view.webContents;
+  const currentUrl = wc.getURL();
+  const shouldInitialLoad = !currentUrl || currentUrl === 'about:blank' || liveOrderState.status === 'error';
+
+  if (bounds && !shouldInitialLoad && liveOrderState.status !== 'error') {
+    attachLiveOrderView(bounds);
+  } else if (!bounds) {
+    // Keep bounds unchanged until renderer reports viewport rect
+  }
+
+  if (shouldInitialLoad) {
+    liveOrderLastLoadFailed = false;
+    updateLiveOrderState({
+      status: 'loading',
+      url: LIVE_ORDER_URL,
+      errorCode: undefined,
+      errorDescription: undefined,
+    });
+    wc.loadURL(LIVE_ORDER_URL).catch((err) => {
+      // did-fail-load already reports non-aborted errors cleanly
+      logMessage('[LiveOrder] Initial loadURL warning: ' + err.message);
+    });
+  }
+
+  return liveOrderState;
+});
+
+ipcMain.handle('live-order-set-bounds', (_event, bounds) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (liveOrderState.status === 'error') {
+    detachLiveOrderView();
+    return false;
+  }
+  attachLiveOrderView(bounds);
+  return true;
+});
+
+ipcMain.handle('live-order-hide', () => {
+  detachLiveOrderView();
+  return true;
+});
+
+ipcMain.handle('live-order-go-back', () => {
+  if (!liveOrderView || liveOrderView.webContents.isDestroyed()) return liveOrderState;
+  const wc = liveOrderView.webContents;
+  if (wc.navigationHistory && wc.navigationHistory.canGoBack()) {
+    wc.navigationHistory.goBack();
+  } else if (typeof wc.canGoBack === 'function' && wc.canGoBack()) {
+    wc.goBack();
+  }
+  return { ...liveOrderState, ...getNavFlags(wc) };
+});
+
+ipcMain.handle('live-order-go-forward', () => {
+  if (!liveOrderView || liveOrderView.webContents.isDestroyed()) return liveOrderState;
+  const wc = liveOrderView.webContents;
+  if (wc.navigationHistory && wc.navigationHistory.canGoForward()) {
+    wc.navigationHistory.goForward();
+  } else if (typeof wc.canGoForward === 'function' && wc.canGoForward()) {
+    wc.goForward();
+  }
+  return { ...liveOrderState, ...getNavFlags(wc) };
+});
+
+ipcMain.handle('live-order-reload', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return liveOrderState;
+  const view = ensureLiveOrderView();
+  const wc = view.webContents;
+  const curUrl = wc.getURL();
+  const wasError =
+    liveOrderState.status === 'error' ||
+    !curUrl ||
+    curUrl === 'about:blank' ||
+    curUrl.startsWith('chrome-error://');
+  liveOrderLastLoadFailed = false;
+  updateLiveOrderState({
+    status: 'loading',
+    errorCode: undefined,
+    errorDescription: undefined,
+  });
+  if (wasError) {
+    wc.loadURL(LIVE_ORDER_URL).catch(() => {});
+  } else {
+    wc.reload();
+  }
+  return liveOrderState;
+});
+
+ipcMain.handle('live-order-get-state', () => {
+  return liveOrderState;
 });
 ipcMain.on('retry-startup', async () => {
   logMessage('Retrying startup requested by renderer...');

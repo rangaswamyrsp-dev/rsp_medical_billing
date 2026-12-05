@@ -290,11 +290,8 @@ export function a4InvoiceHTML(sale: Sale, p: PrinterSettings, medicines: Medicin
 
     const unitName = esc(
       it.sellingUnit ||
-      (it.looseQty && !it.packQty
-        ? pInfo.unitLabel
-        : isConvert
-        ? pInfo.unitLabel
-        : (med?.units || med?.type || pInfo.unitLabel))
+      (med?.units?.trim() ||
+        (it.looseQty && !it.packQty ? pInfo.unitLabel : isConvert ? pInfo.unitLabel : "—"))
     ).toUpperCase();
 
     const rateVal = it.unitMrp !== undefined ? it.unitMrp : it.mrp;

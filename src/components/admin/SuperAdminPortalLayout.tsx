@@ -79,7 +79,6 @@ const TAB_TO_ROUTE: Record<AdminTabKey, string> = {
   audit: "/superadmin/audit-logs",
   admin_settings: "/superadmin/settings",
   medicine_catalogue: "/superadmin/medicine-catalogue",
-  medicine_requests: "/superadmin/medicine-requests",
   medicine_search: "/superadmin/medicine-search",
   company_master: "/superadmin/company-master",
   medicine_types: "/superadmin/medicine-types",
@@ -88,7 +87,6 @@ const TAB_TO_ROUTE: Record<AdminTabKey, string> = {
 };
 
 export function getTabFromPathname(pathname: string): AdminTabKey {
-  if (pathname.includes("/superadmin/medicine-requests")) return "medicine_requests";
   if (pathname.includes("/superadmin/medicine-search")) return "medicine_search";
   if (pathname.includes("/superadmin/company-master")) return "company_master";
   if (pathname.includes("/superadmin/medicine-types")) return "medicine_types";

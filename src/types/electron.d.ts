@@ -1,3 +1,20 @@
+export interface LiveOrderBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface LiveOrderViewState {
+  status: "idle" | "loading" | "ready" | "error";
+  url: string;
+  title: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  errorCode?: number;
+  errorDescription?: string;
+}
+
 export interface ElectronAPI {
   platform: string;
   isElectron: boolean;
@@ -17,6 +34,16 @@ export interface ElectronAPI {
   toggleDevTools: () => void;
   exit: () => void;
   retryStartup: () => void;
+  liveOrder?: {
+    open: (bounds?: LiveOrderBounds) => Promise<LiveOrderViewState>;
+    setBounds: (bounds: LiveOrderBounds) => Promise<boolean>;
+    hide: () => Promise<boolean>;
+    goBack: () => Promise<LiveOrderViewState>;
+    goForward: () => Promise<LiveOrderViewState>;
+    reload: () => Promise<LiveOrderViewState>;
+    getState: () => Promise<LiveOrderViewState>;
+    onStateChange: (cb: (state: LiveOrderViewState) => void) => () => void;
+  };
 }
 
 declare global {

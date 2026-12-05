@@ -18,7 +18,7 @@ import {
   Plus, Trash2, Truck, Pencil, Loader2, AlertCircle, Search, CheckCircle2, Eye, Filter,
 } from "lucide-react";
 import { actions, useStore, type Medicine, type Purchase, type PurchaseItem } from "@/lib/store";
-import { parsePackInfo } from "@/lib/medicine-units";
+import { parsePackInfo, parseNumericPack, isValidNumericPackInput } from "@/lib/medicine-units";
 import { calculatePurchaseLine, calculatePurchaseInvoiceTotals, type PurchaseItemInput } from "@/lib/purchase-calc";
 import { getUser } from "@/lib/auth";
 import { toast } from "sonner";
@@ -34,19 +34,34 @@ type Row = {
   qty: number;         // Stock in base units
   extraQty?: number;   // Extra loose units
   packSize?: number;   // Units per pack
-  pack?: string;       // Packaging label e.g. "1x15", "10x10"
-  unit?: string;       // Base unit label e.g. "Tablet"
+  pack?: number | string;  // Numeric pack count (e.g. 1, 10, 20, 100)
+  unit?: string;           // Product unit/strength/size (e.g. 15g, 500mg, 100ml, Tablet)
+  type?: string;           // Optional product type (e.g. Tablet, Syrup, Drops)
+  category?: string;       // Branded, Generic, or Local
   rate: number;        // Purchase rate per pack
   gst: number;         // GST %
   mrp?: number;        // MRP per pack
   expiry?: string;
 };
 
-const EMPTY_ROW: Row = { name: "", batch: "", qty: 1, extraQty: 0, packSize: 1, pack: "1x10", unit: "Tablet", rate: 0, gst: 5, mrp: 0, expiry: "" };
+const EMPTY_ROW: Row = { name: "", batch: "", qty: 1, extraQty: 0, packSize: 1, pack: undefined, unit: "", type: "", category: "Branded", rate: 0, gst: 5, mrp: 0, expiry: "" };
 
 function PurchasePage() {
   const purchases = useStore((s) => s.purchases);
   const suppliers = useStore((s) => s.suppliers);
+  const medicines = useStore((s) => s.medicines || []);
+
+  const medicineCodeLookup = useMemo(() => {
+    const map = new Map<string, string>();
+    medicines.forEach((m) => {
+      if (m.code) {
+        if (m.id) map.set(`id:${m.id.toLowerCase()}`, m.code.toLowerCase());
+        if (m.name && m.batch) map.set(`nb:${m.name.toLowerCase().trim()}|${m.batch.toLowerCase().trim()}`, m.code.toLowerCase());
+        if (m.name) map.set(`n:${m.name.toLowerCase().trim()}`, m.code.toLowerCase());
+      }
+    });
+    return map;
+  }, [medicines]);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState("");
@@ -119,20 +134,32 @@ function PurchasePage() {
         return false;
       }
 
-      // Search Query: Invoice No, Supplier, Medicine Name, Batch Number
+      // Search Query: Invoice No, Supplier, exact Medicine ID, Medicine Name, Batch Number
       if (!q) return true;
 
       const invoiceMatch = p.invoiceNo && p.invoiceNo.toLowerCase().includes(q);
       const supplierMatch = p.supplier && p.supplier.toLowerCase().includes(q);
-      const itemsMatch = (p.items || []).some(
-        (it) =>
+      const itemsMatch = (p.items || []).some((it) => {
+        const anyIt = it as any;
+        const resolvedCode =
+          (anyIt.code || "").toLowerCase() ||
+          medicineCodeLookup.get(`id:${(anyIt.medicineId || "").toLowerCase()}`) ||
+          medicineCodeLookup.get(`nb:${(it.name || "").toLowerCase().trim()}|${(it.batch || "").toLowerCase().trim()}`) ||
+          medicineCodeLookup.get(`n:${(it.name || "").toLowerCase().trim()}`) ||
+          "";
+        const exactCodeMatch =
+          (resolvedCode && resolvedCode === q) ||
+          ((anyIt.medicineId || "").toLowerCase() === q);
+        return (
+          exactCodeMatch ||
           (it.name && it.name.toLowerCase().includes(q)) ||
           (it.batch && it.batch.toLowerCase().includes(q))
-      );
+        );
+      });
 
       return invoiceMatch || supplierMatch || itemsMatch;
     });
-  }, [purchases, searchQuery, supplierFilter, statusFilter, dateFilter]);
+  }, [purchases, medicineCodeLookup, searchQuery, supplierFilter, statusFilter, dateFilter]);
 
   // Open New Purchase
   const openNewPurchase = () => {
@@ -170,8 +197,9 @@ function PurchasePage() {
               qty: it.qty,
               extraQty: (it as any).extraQty || 0,
               packSize,
-              pack: med?.pack || (it as any).pack || pInfo.rawPack || `${packSize}'s`,
-              unit: med?.units || (it as any).unit || pInfo.unitLabel || "Unit",
+              pack: med?.pack ?? (it as any).pack ?? undefined,
+              unit: med?.units?.trim() || (it as any).unit || "",
+              type: med?.type?.trim() || (it as any).type || "",
               rate: it.rate,
               gst: it.gst ?? 5,
               mrp: it.mrp ?? (med?.mrp || 0),
@@ -199,6 +227,9 @@ function PurchasePage() {
     const valid = rows.filter((r) => r.name.trim() && r.batch.trim() && (Number(r.qty) || 0) > 0);
     if (valid.length === 0)
       return toast.error("Please add at least one valid item with name, batch and quantity");
+    if (valid.some((r) => !isValidNumericPackInput(r.pack))) {
+      return toast.error("Pack must be numeric only (e.g. 1, 10, 15, 30).");
+    }
 
     setSaving(true);
     try {
@@ -228,20 +259,29 @@ function PurchasePage() {
               m.batch.toLowerCase().trim() === r.batch.toLowerCase().trim()
           );
           if (!existing) {
-            const pInfo = parsePackInfo(r.name || "");
-            actions.addMedicine({
-              name: r.name.trim(),
-              batch: r.batch.trim(),
-              mrp: r.mrp || Math.round(r.rate * 1.4),
-              cost: r.rate,
-              new_rate: r.rate,
-              gst: r.gst,
-              stock: r.qty, // Stock is already counted
-              expiry: r.expiry || "",
-              company: supplier.trim(),
-              pack: pInfo.packLabel,
-              units: pInfo.unitLabel,
-            });
+            const existingByName = meds.find(
+              (m: Medicine) => m.name.toLowerCase().trim() === r.name.toLowerCase().trim()
+            );
+            const resolvedPack = parseNumericPack(r.pack, { allowLegacyCompound: true }) ?? existingByName?.pack;
+            actions.addMedicine(
+              {
+                name: r.name.trim(),
+                batch: r.batch.trim(),
+                mrp: r.mrp || Math.round(r.rate * 1.4),
+                cost: r.rate,
+                new_rate: r.rate,
+                gst: r.gst,
+                stock: r.qty, // Stock is already counted
+                expiry: r.expiry || "",
+                company: supplier.trim(),
+                type: r.type?.trim() || existingByName?.type || undefined,
+                pack: resolvedPack,
+                units: r.unit?.trim() || existingByName?.units || undefined,
+                category: r.category || existingByName?.category || "Branded",
+              },
+              undefined,
+              { skipAutoStorage: true }
+            );
           }
         });
 
@@ -1069,7 +1109,7 @@ function PurchasePage() {
 
       {/* ── NEW PURCHASE DIALOG ── */}
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-3xl max-h-[92vh] flex flex-col p-6">
+        <DialogContent className="max-w-5xl max-h-[92vh] flex flex-col p-6">
           <DialogHeader>
             <DialogTitle>New Purchase Entry</DialogTitle>
             <DialogDescription>
@@ -1119,10 +1159,13 @@ function PurchasePage() {
               <TableHeader>
                 <TableRow className="bg-muted/40">
                   <TableHead>Medicine Name</TableHead>
-                  <TableHead className="w-28">Batch</TableHead>
-                  <TableHead className="w-28 text-center">Stock (Units)</TableHead>
+                  <TableHead className="w-24">Type</TableHead>
+                  <TableHead className="w-24">Unit</TableHead>
+                  <TableHead className="w-20">Pack</TableHead>
+                  <TableHead className="w-24">Batch</TableHead>
+                  <TableHead className="w-24 text-center">Stock (Units)</TableHead>
                   <TableHead className="w-24 text-right">P. Rate (₹)</TableHead>
-                  <TableHead className="w-20 text-center">GST %</TableHead>
+                  <TableHead className="w-16 text-center">GST %</TableHead>
                   <TableHead className="w-10" />
                 </TableRow>
               </TableHeader>
@@ -1137,6 +1180,42 @@ function PurchasePage() {
                         }
                         placeholder="e.g. Paracetamol 500mg"
                         className="h-8 text-xs"
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Input
+                        value={r.type || ""}
+                        onChange={(e) =>
+                          setRows(rows.map((x, k) => (k === i ? { ...x, type: e.target.value } : x)))
+                        }
+                        placeholder="Tablet / Syrup"
+                        className="h-8 text-xs"
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Input
+                        value={r.unit || ""}
+                        onChange={(e) =>
+                          setRows(rows.map((x, k) => (k === i ? { ...x, unit: e.target.value } : x)))
+                        }
+                        placeholder="500mg / 100ml"
+                        className="h-8 text-xs"
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Input
+                        type="number"
+                        min={1}
+                        step={1}
+                        inputMode="numeric"
+                        value={r.pack ?? ""}
+                        onChange={(e) => {
+                          const digits = e.target.value.replace(/[^0-9]/g, "");
+                          const parsed = digits ? parseInt(digits, 10) : undefined;
+                          setRows(rows.map((x, k) => (k === i ? { ...x, pack: parsed && parsed > 0 ? parsed : undefined, packSize: parsed && parsed > 0 ? parsed : 1 } : x)));
+                        }}
+                        placeholder="10"
+                        className="h-8 text-xs font-mono"
                       />
                     </TableCell>
                     <TableCell>

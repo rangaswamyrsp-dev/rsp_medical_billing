@@ -245,11 +245,10 @@ export function CatalogueImportView({
           {/* Step 1 */}
           <div className="flex items-center gap-2">
             <div
-              className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
-                currentStep >= 1
-                  ? "bg-[#08A66A] text-white"
-                  : "bg-slate-200 text-slate-600"
-              }`}
+              className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold ${currentStep >= 1
+                ? "bg-[#08A66A] text-white"
+                : "bg-slate-200 text-slate-600"
+                }`}
             >
               1
             </div>
@@ -263,19 +262,17 @@ export function CatalogueImportView({
           </div>
 
           <div
-            className={`h-0.5 w-12 md:w-24 ${
-              currentStep >= 2 ? "bg-[#08A66A]" : "bg-slate-300"
-            }`}
+            className={`h-0.5 w-12 md:w-24 ${currentStep >= 2 ? "bg-[#08A66A]" : "bg-slate-300"
+              }`}
           />
 
           {/* Step 2 */}
           <div className="flex items-center gap-2">
             <div
-              className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
-                currentStep >= 2
-                  ? "bg-[#1E60F2] text-white"
-                  : "bg-slate-200 text-slate-600"
-              }`}
+              className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold ${currentStep >= 2
+                ? "bg-[#1E60F2] text-white"
+                : "bg-slate-200 text-slate-600"
+                }`}
             >
               2
             </div>
@@ -289,19 +286,17 @@ export function CatalogueImportView({
           </div>
 
           <div
-            className={`h-0.5 w-12 md:w-24 ${
-              currentStep >= 3 ? "bg-[#08A66A]" : "bg-slate-300"
-            }`}
+            className={`h-0.5 w-12 md:w-24 ${currentStep >= 3 ? "bg-[#08A66A]" : "bg-slate-300"
+              }`}
           />
 
           {/* Step 3 */}
           <div className="flex items-center gap-2">
             <div
-              className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
-                currentStep >= 3
-                  ? "bg-[#08A66A] text-white"
-                  : "bg-slate-200 text-slate-600"
-              }`}
+              className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-bold ${currentStep >= 3
+                ? "bg-[#08A66A] text-white"
+                : "bg-slate-200 text-slate-600"
+                }`}
             >
               3
             </div>
@@ -520,11 +515,10 @@ export function CatalogueImportView({
                     <td className="px-3 py-2 whitespace-nowrap">
                       {row.ethical_generic_classification ? (
                         <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium ${
-                            row.ethical_generic_classification.toLowerCase().includes("generic")
-                              ? "bg-amber-50 text-amber-800 border border-amber-200/60"
-                              : "bg-emerald-50 text-emerald-800 border border-emerald-200/60"
-                          }`}
+                          className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium ${row.ethical_generic_classification.toLowerCase().includes("generic")
+                            ? "bg-amber-50 text-amber-800 border border-amber-200/60"
+                            : "bg-emerald-50 text-emerald-800 border border-emerald-200/60"
+                            }`}
                         >
                           {row.ethical_generic_classification}
                         </span>

@@ -29,6 +29,8 @@ import {
 } from "@/lib/medicine-units";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
+import { filterSearchMedicines, ScannerBurstTracker } from "@/lib/barcode-scanner";
+import { sb_searchMedicines, sb_lookupMedicinesByCode } from "@/lib/medicines-supabase";
 
 export const Route = createFileRoute("/_app/inventory")({
   head: () => ({
@@ -78,13 +80,69 @@ function InventoryPage() {
   const [typeFilter, setTypeFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [mfrFilter, setMfrFilter] = useState("all");
-  const [supplierFilter, setSupplierFilter] = useState("all");
   const [stockFilter, setStockFilter] = useState<string>("all");
+  const [supplierFilter, setSupplierFilter] = useState("all");
+  const invScanBurstRef = useRef(new ScannerBurstTracker());
 
   useEffect(() => {
     actions.syncMedicines();
     actions.syncSuppliers();
   }, []);
+
+  // Debounced Supabase fallback search for large inventories or exact Medicine IDs
+  useEffect(() => {
+    const raw = query.trim();
+    if (raw.length < 2) return;
+    const tid = tenant?.id;
+    if (!tid) return;
+
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const { medicines: remoteMeds } = await sb_searchMedicines(tid, raw);
+        if (active && remoteMeds && remoteMeds.length > 0) {
+          actions.mergeMedicines(remoteMeds);
+        }
+      } catch { }
+    }, 280);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query, tenant?.id]);
+
+  // Physical barcode scanner / Enter key exact Medicine ID lookup inside Inventory search bar
+  const handleInventorySearchKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      invScanBurstRef.current.recordKey(e.key);
+      return;
+    }
+    if (e.key !== "Enter") return;
+
+    const trimmed = query.trim();
+    const isBurst = invScanBurstRef.current.isRecentScannerBurst();
+    invScanBurstRef.current.reset();
+    if (!trimmed) return;
+
+    const tid = tenant?.id;
+    if (!tid) return;
+
+    // Trigger exact Supabase lookup on scanner burst or when query is an exact code token
+    if (isBurst || /^[A-Za-z0-9\-_]{3,64}$/.test(trimmed)) {
+      e.preventDefault();
+      const lookup = await sb_lookupMedicinesByCode(tid, trimmed);
+      if (lookup.status === "ok" && lookup.medicines.length > 0) {
+        actions.mergeMedicines(lookup.medicines);
+        setQuery(lookup.code);
+        toast.success(
+          `Found ${lookup.medicines.length} inventory batch${lookup.medicines.length > 1 ? "es" : ""} for ${lookup.code}`
+        );
+      } else if (isBurst) {
+        toast.error(`Medicine Not Found (${trimmed})`);
+      }
+    }
+  };
 
   // Distinct options extracted dynamically from inventory
   const distinctTypes = useMemo(() => {
@@ -136,28 +194,13 @@ function InventoryPage() {
     return toLocalDateStr(d);
   }, []);
 
-  // Filtered List
+  // Filtered List (shared exact Medicine ID + partial Name/Batch/MFR/HSN/Location search)
   const filteredList = useMemo(() => {
-    const q = query.toLowerCase().trim();
+    const textMatched = query.trim()
+      ? filterSearchMedicines(meds, query, { includeExtraFields: true })
+      : meds;
 
-    return meds.filter((m) => {
-      // 1. Text Search Filter
-      if (q) {
-        const match = [
-          m.name,
-          m.generic ?? "",
-          m.batch,
-          m.company ?? "",
-          m.supplier ?? "",
-          m.code ?? "",
-          m.hsn ?? "",
-          m.type ?? "",
-          m.category ?? "",
-          m.rack ?? "",
-          m.box_no ?? "",
-        ].some((v) => v.toLowerCase().includes(q));
-        if (!match) return false;
-      }
+    return textMatched.filter((m) => {
 
       // 2. Date Added Filter
       if (dateFilter !== "all") {
@@ -447,9 +490,10 @@ function InventoryPage() {
                 <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   className="pl-8 h-9 text-xs"
-                  placeholder="Search name, batch, HSN..."
+                  placeholder="Search name, ID (ACA0002), batch, HSN..."
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={handleInventorySearchKeyDown}
                 />
               </div>
             </div>
@@ -727,7 +771,7 @@ function StockTable({ list }: { list: Medicine[] }) {
                     {m.expiry || "—"}
                   </span>
                 </TableCell>
-                <TableCell className="text-xs text-muted-foreground">{m.pack || "—"}</TableCell>
+                <TableCell className="text-xs text-muted-foreground">{m.pack ?? "—"}</TableCell>
                 <TableCell className="text-right tabular-nums text-xs">
                   {val.packPurchaseRate > 0 ? `₹${val.packPurchaseRate.toFixed(2)}` : "—"}
                 </TableCell>
@@ -762,9 +806,9 @@ function StockTable({ list }: { list: Medicine[] }) {
                   </span>
                 </TableCell>
 
-                {/* Separate Unit Column (Unit Label Only) */}
+                {/* Separate Unit Column (medicines.units) */}
                 <TableCell className="text-xs text-foreground font-medium">
-                  {pInfo.unitLabel}
+                  {m.units?.trim() || "—"}
                 </TableCell>
                 <TableCell className="text-right tabular-nums font-semibold text-xs">
                   <div>₹{val.retailValuation.toLocaleString("en-IN")}</div>

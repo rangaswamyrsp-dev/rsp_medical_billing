@@ -40,6 +40,7 @@ type DatePeriod =
 
 export function StockAuditHistoryPage() {
   const stockAdjustments = useStore((s) => s.stockAdjustments || []);
+  const medicines = useStore((s) => s.medicines || []);
 
   // Date Period Filter
   const [period, setPeriod] = useState<DatePeriod>("all");
@@ -60,7 +61,17 @@ export function StockAuditHistoryPage() {
 
   useEffect(() => {
     actions.syncStockAdjustments();
+    actions.syncMedicines();
   }, []);
+
+  const medicineCodeMap = useMemo(() => {
+    const map = new Map<string, string>();
+    medicines.forEach((m) => {
+      if (m.id && m.code) map.set(m.id.toLowerCase(), m.code.toLowerCase());
+      if (m.name && m.code) map.set(`n:${m.name.toLowerCase().trim()}`, m.code.toLowerCase());
+    });
+    return map;
+  }, [medicines]);
 
   // Distinct values for filter dropdowns
   const distinctMedicines = useMemo(() => {
@@ -158,9 +169,16 @@ export function StockAuditHistoryPage() {
         if (!matchReq && !matchApp) return false;
       }
 
-      // Free Search
+      // Free Search (supports exact Medicine ID + partial Name / Batch / Manufacturer / Reason / Adjustment No)
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
+        const linkedCode =
+          medicineCodeMap.get((adj.medicineId || "").toLowerCase()) ||
+          medicineCodeMap.get(`n:${(adj.medicineName || "").toLowerCase().trim()}`) ||
+          "";
+        const exactIdMatch =
+          (adj.medicineId || "").toLowerCase() === q ||
+          (linkedCode && linkedCode === q);
         const m1 = adj.medicineName.toLowerCase().includes(q);
         const m2 = adj.batch.toLowerCase().includes(q);
         const m3 = (adj.manufacturer || "").toLowerCase().includes(q);
@@ -168,13 +186,14 @@ export function StockAuditHistoryPage() {
         const m5 = adj.adjustmentNo.toLowerCase().includes(q);
         const m6 = adj.requestedByName.toLowerCase().includes(q);
         const m7 = (adj.approvedByName || "").toLowerCase().includes(q);
-        if (!m1 && !m2 && !m3 && !m4 && !m5 && !m6 && !m7) return false;
+        if (!exactIdMatch && !m1 && !m2 && !m3 && !m4 && !m5 && !m6 && !m7) return false;
       }
 
       return true;
     });
   }, [
     stockAdjustments,
+    medicineCodeMap,
     dateRange,
     statusFilter,
     typeFilter,

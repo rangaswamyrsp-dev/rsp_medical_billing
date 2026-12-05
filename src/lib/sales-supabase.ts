@@ -65,21 +65,24 @@ export async function sb_fetchSales(tenantId: string): Promise<{ sales: Sale[]; 
   if (sError) return { sales: [], error: sError.message };
   if (!saleRows || saleRows.length === 0) return { sales: [], error: null };
 
-  // 2. Fetch sale items for current tenant (non-fatal if items fail)
-  let itemRows: any[] = [];
-  try {
-    const { data: iRows, error: iError } = await supabase
-      .from("sale_items")
-      .select("*")
-      .eq("tenant_id", cleanTenant);
+  // 2. Fetch sale items for current tenant.
+  //    NOTE: sale_items failure is NON-FATAL — some legacy invoices pre-dating the
+  //    items-sync fix may not have corresponding sale_items rows. We always return
+  //    the sales headers; items are shown as empty with an "unavailable" label in UI.
+  const { data: itemRows, error: iError } = await supabase
+    .from("sale_items")
+    .select("*")
+    .eq("tenant_id", cleanTenant);
 
-    if (iError) {
-      console.warn("[sales] sb_fetchSales itemRows warning:", iError.message);
-    } else if (iRows) {
-      itemRows = iRows;
-    }
-  } catch (err) {
-    console.warn("[sales] sb_fetchSales itemRows exception:", err);
+  if (iError) {
+    console.warn("[sales] sb_fetchSales: sale_items fetch warning (non-fatal):", {
+      code: iError.code,
+      message: iError.message,
+      details: iError.details,
+      hint: iError.hint,
+    });
+    // Continue — do NOT hide sales because of an items-fetch failure.
+    // Items will appear as empty arrays; UI shows "Item details unavailable".
   }
 
   // 3. Group items by sale_id

@@ -17,7 +17,7 @@ export type PurchaseItemInput = {
   rate: number;             // Purchase rate per pack (or per base unit if packSize === 1)
   gst?: number;             // GST percentage (e.g. 5, 12, 18)
   mrp?: number;             // Selling price per pack
-  pack?: string;            // Pack string e.g. "1x15", "10x10", "100ml"
+  pack?: number | string;     // Numeric pack count (e.g. 1, 10, 20, 100)
   packSize?: number;        // Base units per pack
   unit?: string;            // Base unit label e.g. "Tablet", "Capsule", "ml"
   qtyMode?: "stock" | "packs"; // Default: 'stock' when editing base units, 'packs' if pure pack count

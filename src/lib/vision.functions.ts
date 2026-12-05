@@ -289,6 +289,8 @@ export const extractRowsFromImage = createServerFn({ method: "POST" })
           if (k.includes("pack")) return it.pack;
           if (k.includes("hsn")) return it.hsn ?? "";
           if (k.includes("drug") || k.includes("composition") || k.includes("generic")) return it.drug_name;
+          if (k.includes("type") || k.includes("form")) return it.type ?? "";
+          if (k.includes("unit") || k.includes("size")) return it.unit ?? "";
           if (k.includes("supplier")) return inv.supplier;
           if (k.includes("invoice")) return inv.invoice_no;
           return "";

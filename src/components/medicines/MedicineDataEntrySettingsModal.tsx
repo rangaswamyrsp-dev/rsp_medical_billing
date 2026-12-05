@@ -106,302 +106,197 @@ export function MedicineDataEntrySettingsModal({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {/* Medicine Code */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    Medicine Code
-                    <span className="text-[10px] text-muted-foreground block">Auto-derived from catalogue/sequence</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] text-slate-400">Locked</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* Medicine Name */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    Medicine Name (Brand)
-                    <span className="text-[10px] text-muted-foreground block">Primary medicine brand</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] text-slate-400">Locked</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* Manufacturer */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Manufacturer (MFR)</td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_manufacturer}
-                      onChange={() => handleToggle("show_manufacturer")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_manufacturer}
-                      onChange={() => handleToggle("edit_manufacturer")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center text-slate-400">-</td>
-                </tr>
-
-                {/* Type & Formulation */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Type / Formulation</td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_type}
-                      onChange={() => handleToggle("show_type")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_type}
-                      onChange={() => handleToggle("edit_type")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center text-slate-400">-</td>
-                </tr>
-
-                {/* Category (Ethical / Generic) */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Category (Ethical / Generic)</td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_category}
-                      onChange={() => handleToggle("show_category")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_category}
-                      onChange={() => handleToggle("edit_category")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center text-slate-400">-</td>
-                </tr>
-
-                {/* HSN Code */}
-                <tr className="hover:bg-slate-50 bg-blue-50/20">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    HSN Code
-                    <span className="text-[10px] text-muted-foreground block">Tax classification for GST</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_hsn}
-                      onChange={() => handleToggle("show_hsn")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_hsn}
-                      onChange={() => handleToggle("edit_hsn")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.require_hsn}
-                      onChange={() => handleToggle("require_hsn")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                </tr>
-
-                {/* Dosage / Strength */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Dosage / Strength</td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_strength}
-                      onChange={() => handleToggle("show_strength")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_strength}
-                      onChange={() => handleToggle("edit_strength")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.require_strength}
-                      onChange={() => handleToggle("require_strength")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                </tr>
-
-                {/* Pack Size */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Packaging (Pack Size)</td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_pack}
-                      onChange={() => handleToggle("show_pack")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_pack}
-                      onChange={() => handleToggle("edit_pack")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center text-slate-400">-</td>
-                </tr>
-
-                {/* Batch Number */}
-                <tr className="hover:bg-slate-50 bg-amber-50/20">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    Batch Number
-                    <span className="text-[10px] text-amber-700 block">Critical for batch inventory</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* Expiry Date */}
-                <tr className="hover:bg-slate-50 bg-amber-50/20">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    Expiry Date
-                    <span className="text-[10px] text-amber-700 block">Required for sales safety</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* Purchase Rate */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Purchase Rate (₹ Cost)</td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* MRP */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    MRP (₹ Retail Price)
-                    <span className="text-[10px] text-muted-foreground block">Allow editing catalogue MRP</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_mrp}
-                      onChange={() => handleToggle("edit_mrp")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* Quantity */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">Quantity (Stock)</td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-bold text-slate-500">Always</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_quantity}
-                      onChange={() => handleToggle("edit_quantity")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <span className="text-[11px] font-semibold text-emerald-600">Yes</span>
-                  </td>
-                </tr>
-
-                {/* Extra Qty */}
-                <tr className="hover:bg-slate-50">
-                  <td className="p-2.5 font-medium text-slate-800">
-                    Extra Qty (Cutting Medicine)
-                    <span className="text-[10px] text-muted-foreground block">Default is 0</span>
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.show_extra_qty}
-                      onChange={() => handleToggle("show_extra_qty")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center">
-                    <input
-                      type="checkbox"
-                      checked={formState.edit_extra_qty}
-                      onChange={() => handleToggle("edit_extra_qty")}
-                      className="rounded accent-blue-600 cursor-pointer"
-                    />
-                  </td>
-                  <td className="p-2.5 text-center text-slate-400">-</td>
-                </tr>
+                {(
+                  [
+                    {
+                      label: "Medicine Name",
+                      sub: "Primary brand name from catalogue",
+                      showKey: "show_name",
+                      editKey: "edit_name",
+                      reqKey: "require_name",
+                    },
+                    {
+                      label: "Manufacturer",
+                      sub: "Manufacturer / Marketing company",
+                      showKey: "show_manufacturer",
+                      editKey: "edit_manufacturer",
+                      reqKey: "require_manufacturer",
+                    },
+                    {
+                      label: "Composition",
+                      sub: "Active drug composition / generic",
+                      showKey: "show_composition",
+                      editKey: "edit_composition",
+                      reqKey: "require_composition",
+                    },
+                    {
+                      label: "Strength",
+                      sub: "Dosage strength (e.g. 650 mg)",
+                      showKey: "show_strength",
+                      editKey: "edit_strength",
+                      reqKey: "require_strength",
+                    },
+                    {
+                      label: "Dosage Form",
+                      sub: "Tablet, Capsule, Syrup, Injection...",
+                      showKey: "show_dosage_form",
+                      editKey: "edit_dosage_form",
+                      reqKey: "require_dosage_form",
+                    },
+                    {
+                      label: "Medicine Type",
+                      sub: "Formulation classification type",
+                      showKey: "show_type",
+                      editKey: "edit_type",
+                      reqKey: "require_type",
+                    },
+                    {
+                      label: "Pack Size",
+                      sub: "Units per strip / bottle / pack",
+                      showKey: "show_pack",
+                      editKey: "edit_pack",
+                      reqKey: "require_pack",
+                    },
+                    {
+                      label: "Pack Unit",
+                      sub: "Unit label (e.g. 1 Strip, Tabs, ml)",
+                      showKey: "show_pack_unit",
+                      editKey: "edit_pack_unit",
+                      reqKey: "require_pack_unit",
+                    },
+                    {
+                      label: "HSN Code",
+                      sub: "Tax classification for GST",
+                      showKey: "show_hsn",
+                      editKey: "edit_hsn",
+                      reqKey: "require_hsn",
+                      highlight: "bg-blue-50/20",
+                    },
+                    {
+                      label: "GST",
+                      sub: "Applicable GST % (0, 5, 12, 18)",
+                      showKey: "show_gst",
+                      editKey: "edit_gst",
+                      reqKey: "require_gst",
+                      highlight: "bg-blue-50/20",
+                    },
+                    {
+                      label: "Supplier",
+                      sub: "Distributor / Opening Stock",
+                      showKey: "show_supplier",
+                      editKey: "edit_supplier",
+                      reqKey: "require_supplier",
+                    },
+                    {
+                      label: "Invoice Number",
+                      sub: "Enable / disable batch purchase invoice ref",
+                      showKey: "show_invoice_no",
+                      editKey: "edit_invoice_no",
+                      reqKey: "require_invoice_no",
+                      highlight: "bg-emerald-50/30",
+                    },
+                    {
+                      label: "Batch Number",
+                      sub: "Critical for batch inventory",
+                      showKey: "show_batch",
+                      editKey: "edit_batch",
+                      reqKey: "require_batch",
+                      highlight: "bg-amber-50/20",
+                      subClass: "text-amber-700",
+                    },
+                    {
+                      label: "Expiry Date",
+                      sub: "Required for sales safety (YYYY-MM)",
+                      showKey: "show_expiry",
+                      editKey: "edit_expiry",
+                      reqKey: "require_expiry",
+                      highlight: "bg-amber-50/20",
+                      subClass: "text-amber-700",
+                    },
+                    {
+                      label: "Purchase Rate",
+                      sub: "₹ Cost per pack",
+                      showKey: "show_cost",
+                      editKey: "edit_cost",
+                      reqKey: "require_cost",
+                    },
+                    {
+                      label: "MRP",
+                      sub: "₹ Retail price per pack",
+                      showKey: "show_mrp",
+                      editKey: "edit_mrp",
+                      reqKey: "require_mrp",
+                    },
+                    {
+                      label: "Quantity",
+                      sub: "Number of packs / strips",
+                      showKey: "show_quantity",
+                      editKey: "edit_quantity",
+                      reqKey: "require_quantity",
+                    },
+                    {
+                      label: "Extra Quantity",
+                      sub: "Cutting / loose base units (default 0)",
+                      showKey: "show_extra_qty",
+                      editKey: "edit_extra_qty",
+                      reqKey: "require_extra_qty",
+                    },
+                    {
+                      label: "Medicine Image",
+                      sub: "Catalogue image preview / custom image",
+                      showKey: "show_image",
+                      editKey: "edit_image",
+                      reqKey: "require_image",
+                    },
+                  ] as Array<{
+                    label: string;
+                    sub: string;
+                    showKey: keyof ShopDataEntrySettings;
+                    editKey: keyof ShopDataEntrySettings;
+                    reqKey: keyof ShopDataEntrySettings;
+                    highlight?: string;
+                    subClass?: string;
+                  }>
+                ).map((row) => {
+                  const isShown = Boolean(formState[row.showKey]);
+                  return (
+                    <tr key={row.showKey} className={`hover:bg-slate-50 ${row.highlight || ""} ${!isShown ? "opacity-60" : ""}`}>
+                      <td className="p-2.5 font-medium text-slate-800">
+                        {row.label}
+                        <span className={`text-[10px] block ${row.subClass || "text-muted-foreground"}`}>{row.sub}</span>
+                      </td>
+                      <td className="p-2.5 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${row.label} Show`}
+                          checked={Boolean(formState[row.showKey])}
+                          onChange={() => handleToggle(row.showKey)}
+                          className="rounded accent-blue-600 cursor-pointer"
+                        />
+                      </td>
+                      <td className="p-2.5 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${row.label} Editable`}
+                          disabled={!isShown}
+                          checked={isShown && Boolean(formState[row.editKey])}
+                          onChange={() => handleToggle(row.editKey)}
+                          className="rounded accent-blue-600 cursor-pointer disabled:cursor-not-allowed"
+                        />
+                      </td>
+                      <td className="p-2.5 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${row.label} Required`}
+                          disabled={!isShown}
+                          checked={isShown && Boolean(formState[row.reqKey])}
+                          onChange={() => handleToggle(row.reqKey)}
+                          className="rounded accent-blue-600 cursor-pointer disabled:cursor-not-allowed"
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

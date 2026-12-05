@@ -2,6 +2,8 @@ import * as XLSX from "xlsx";
 import type { Medicine } from "@/data/medicines";
 import {
   parsePackInfo,
+  parseNumericPack,
+  isValidNumericPackInput,
   calculateStock,
   calculateUnitMrp,
   calculateUnitPurchaseRate,
@@ -18,6 +20,7 @@ export interface ParsedImportRow {
   supplierDate?: string;
   company: string; // MFR
   type: string;
+  category?: string;
   drugName: string; // Drug Name / Composition
   hsn: string;
   pack: string;
@@ -40,7 +43,7 @@ export interface ParsedImportRow {
   source?: string;
 }
 
-export const SAMPLE_EXCEL_PASTE_TEXT = `Medicine Name\tSupplier\tInvoice No\tSupplier Date\tMFR\tDrug Name / Composition\tType\tHSN\tPack\tBatch\tExpiry\tMRP\tP. Rate\tGST\tQty\tExtra Qty\tUnit\nCETABLOCK TRIO\tAMBIKAA MEDINEEDS\t2600073008278\t29/09/2026\tATO\tACECLOFENAC + PARACETAMOL\tTablet\t30049099\t10x10\t25S3GTB062\t2027-08\t201.56\t170.00\t5\t10\t0\tTablet`;
+export const SAMPLE_EXCEL_PASTE_TEXT = `Medicine Name\tSupplier\tInvoice No\tSupplier Date\tMFR\tDrug Name / Composition\tTypes\tUnit\tCategory\tHSN\tPack Size\tBatch\tExpiry\tMRP\tP. Rate\tGST\tQty\tExtra Qty\nCETABLOCK TRIO\tAMBIKAA MEDINEEDS\t2600073008278\t29/09/2026\tATO\tACECLOFENAC + PARACETAMOL\tTablet\t500mg\tBranded\t30049099\t10\t25S3GTB062\t2027-08\t201.56\t170.00\t5\t10\t0`;
 
 /** Format date string or excel serial to YYYY-MM */
 export function normalizeExpiryDate(val: any): string {
@@ -123,9 +126,11 @@ export function exportInventoryToExcel(
       "Supplier": m.supplier || "—",
       "MFR": m.company || "—",
       "Drug Name / Composition": m.generic || "—",
-      "Type": m.type || "Tablet",
+      "Type": m.type?.trim() || "—",
+      "Unit": m.units?.trim() || "—",
+      "Category": m.category || "—",
       "HSN": m.hsn || "—",
-      "Pack": m.pack || "—",
+      "Pack": m.pack !== undefined && m.pack !== null ? m.pack : "—",
       "Batch": m.batch,
       "Expiry": m.expiry || "—",
       "MRP (Pack)": v.packMrp.toFixed(2),
@@ -133,7 +138,6 @@ export function exportInventoryToExcel(
       "GST %": m.gst,
       "Qty (Packs)": packQty,
       "Extra Qty": extraQty,
-      "Unit": info.unitLabel,
       "Stock (Base Units)": v.stockUnits,
       "Purchase Valuation (Cost)": v.purchaseValuation,
       "Retail Valuation (MRP)": v.retailValuation,
@@ -147,9 +151,11 @@ export function exportInventoryToExcel(
     { wch: 22 }, // Supplier
     { wch: 18 }, // MFR
     { wch: 28 }, // Composition
-    { wch: 12 }, // Type
+    { wch: 16 }, // Type
+    { wch: 14 }, // Unit
+    { wch: 12 }, // Category
     { wch: 12 }, // HSN
-    { wch: 12 }, // Pack
+    { wch: 10 }, // Pack
     { wch: 14 }, // Batch
     { wch: 12 }, // Expiry
     { wch: 14 }, // MRP
@@ -157,8 +163,9 @@ export function exportInventoryToExcel(
     { wch: 8 },  // GST
     { wch: 12 }, // Qty (Packs)
     { wch: 10 }, // Extra Qty
-    { wch: 12 }, // Unit
     { wch: 18 }, // Stock
+    { wch: 22 }, // Purchase Valuation
+    { wch: 20 }, // Retail Valuation
     { wch: 10 }, // Rack
   ];
 
@@ -168,28 +175,29 @@ export function exportInventoryToExcel(
   XLSX.writeFile(wb, fileName);
 }
 
-/** Generate a clean template for bulk import matching the standardized 18 fields */
+/** Generate a clean template for bulk import with separate Types, Unit, and Pack Size columns */
 export function generateMedicineExcelTemplate() {
   const sampleData = [
     {
-      "Medicine Name": "CETABLOCK TRIO",
+      "Medicine Name": "PARACETAMOL 500",
       "Supplier": "AMBIKAA MEDINEEDS",
       "Invoice No": "2600073008278",
       "Supplier Date": "29/09/2026",
-      "MFR": "ATO",
-      "Drug Name / Composition": "ACECLOFENAC + PARACETAMOL",
-      "Type": "Tablet",
+      "MFR": "CIPLA",
+      "Drug Name / Composition": "PARACETAMOL IP 500MG",
+      "Types": "Tablet",
+      "Unit": "500mg",
+      "Category": "Branded",
       "HSN": "30049099",
-      "Pack": "10x10",
+      "Pack Size": 10,
       "Batch": "25S3GTB062",
       "Expiry": "2027-08",
-      "MRP": 201.56,
-      "P. Rate": 170.00,
+      "MRP": 20.00,
+      "P. Rate": 14.00,
       "GST %": 5,
       "Qty (Packs)": 10,
       "Extra Qty": 0,
-      "Unit": "Tablet",
-      "Stock (Base Units)": 1000,
+      "Stock (Base Units)": 100,
     },
     {
       "Medicine Name": "DOLO 650",
@@ -198,9 +206,11 @@ export function generateMedicineExcelTemplate() {
       "Supplier Date": "01/10/2026",
       "MFR": "MICRO",
       "Drug Name / Composition": "PARACETAMOL 650MG",
-      "Type": "Tablet",
+      "Types": "Tablet",
+      "Unit": "650mg",
+      "Category": "Branded",
       "HSN": "300490",
-      "Pack": "1x15",
+      "Pack Size": 15,
       "Batch": "DL9901",
       "Expiry": "2028-03",
       "MRP": 34.00,
@@ -208,7 +218,6 @@ export function generateMedicineExcelTemplate() {
       "GST %": 12,
       "Qty (Packs)": 5,
       "Extra Qty": 6,
-      "Unit": "Tablet",
       "Stock (Base Units)": 81,
     },
     {
@@ -218,9 +227,11 @@ export function generateMedicineExcelTemplate() {
       "Supplier Date": "05/10/2026",
       "MFR": "GLENMARK",
       "Drug Name / Composition": "LEVOSALBUTAMOL + AMBROXOL",
-      "Type": "Syrup",
+      "Types": "Syrup",
+      "Unit": "100ml",
+      "Category": "Branded",
       "HSN": "300490",
-      "Pack": "100ml",
+      "Pack Size": 1,
       "Batch": "ASC554",
       "Expiry": "2027-02",
       "MRP": 118.00,
@@ -228,8 +239,7 @@ export function generateMedicineExcelTemplate() {
       "GST %": 12,
       "Qty (Packs)": 1,
       "Extra Qty": 0,
-      "Unit": "ml",
-      "Stock (Base Units)": 100,
+      "Stock (Base Units)": 1,
     },
   ];
 
@@ -241,9 +251,11 @@ export function generateMedicineExcelTemplate() {
     { wch: 14 }, // Supplier Date
     { wch: 16 }, // MFR
     { wch: 28 }, // Composition
-    { wch: 12 }, // Type
+    { wch: 14 }, // Type
+    { wch: 12 }, // Unit
+    { wch: 12 }, // Category
     { wch: 12 }, // HSN
-    { wch: 12 }, // Pack
+    { wch: 10 }, // Pack
     { wch: 14 }, // Batch
     { wch: 12 }, // Expiry
     { wch: 10 }, // MRP
@@ -251,7 +263,6 @@ export function generateMedicineExcelTemplate() {
     { wch: 8 },  // GST
     { wch: 12 }, // Qty (Packs)
     { wch: 10 }, // Extra Qty
-    { wch: 10 }, // Unit
     { wch: 18 }, // Stock
   ];
 
@@ -270,6 +281,7 @@ function processImportRow(
     company?: string;
     drugName?: string;
     type?: string;
+    category?: string;
     hsn?: string;
     pack?: string;
     batch?: string;
@@ -311,11 +323,24 @@ function processImportRow(
     errors.push("Extra Qty cannot be negative");
   }
 
-  // Parse pack configuration and calculate authoritative stock
+  const sanitizePlaceholder = (v?: string) => {
+    const clean = (v ?? "").trim();
+    return clean === "—" || clean === "-" || clean.toUpperCase() === "N/A" ? "" : clean;
+  };
+  const cleanRawType = sanitizePlaceholder(raw.type);
+  const cleanRawUnit = sanitizePlaceholder(raw.unit);
+  const cleanRawPack = sanitizePlaceholder(raw.pack);
+
+  if (!isValidNumericPackInput(cleanRawPack)) {
+    errors.push("Pack must be numeric only (e.g. 1, 10, 20, 100)");
+  }
+
+  // Parse pack configuration strictly for numeric Pack values (or default 1 for stock calculation when empty)
+  const numericPack = parseNumericPack(cleanRawPack);
   const pInfo = parsePackInfo({
-    pack: raw.pack,
-    unit: raw.unit,
-    type: raw.type,
+    pack: numericPack,
+    unit: cleanRawUnit,
+    type: cleanRawType,
   });
 
   const calculatedStock = calculateStock(raw.qtyPacks, raw.extraQty, pInfo.packSize);
@@ -344,6 +369,10 @@ function processImportRow(
       : "WARNING";
   }
 
+  const rawCatLower = (raw.category || "").trim().toLowerCase();
+  const normalizedCategory =
+    rawCatLower === "generic" ? "Generic" : rawCatLower === "local" ? "Local" : rawCatLower === "branded" ? "Branded" : "";
+
   return {
     id: `row-${idx}-${Date.now()}`,
     name: raw.name.trim(),
@@ -352,9 +381,10 @@ function processImportRow(
     supplierDate: raw.supplierDate?.trim() || "",
     company: raw.company?.trim() || "",
     drugName: raw.drugName?.trim() || "",
-    type: raw.type?.trim() || (pInfo.unitLabel === "ml" ? "Syrup" : "Tablet"),
+    type: cleanRawType,
+    category: normalizedCategory,
     hsn: raw.hsn?.trim() || "",
-    pack: raw.pack?.trim() || pInfo.rawPack || `${pInfo.packSize}'s`,
+    pack: numericPack !== undefined ? String(numericPack) : cleanRawPack,
     batch: raw.batch?.trim() || "",
     expiry: raw.expiry?.trim() || "",
     mrp: raw.mrp,
@@ -367,7 +397,7 @@ function processImportRow(
     stock: calculatedStock,
     importedStock: raw.importedStock,
     stockDiscrepancy,
-    unit: raw.unit?.trim() || pInfo.unitLabel,
+    unit: cleanRawUnit,
     packSize: pInfo.packSize,
     unitMrp,
     unitCost,
@@ -418,10 +448,11 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
   const dateKey = findKey(["supplierdate", "invoicedate", "billdate", "date"]);
   const mfrKey = findKey(["manufacturer", "mfr", "company", "mfg", "brand", "make"]);
   const drugKey = findKey(["drugname", "composition", "drugnamecomposition", "generic", "genericname", "salt", "saltcomposition"]);
-  const typeKey = findKey(["type", "types", "medicinetype", "dosageform", "form"]);
+  const typeKey = findKey(["types", "type", "medicinetype", "dosageform", "form"], ["category", "gst", "tax"]);
+  const categoryKey = findKey(["category", "cat", "productcategory"]);
   const hsnKey = findKey(["hsncode", "hsn", "hsnsac", "sac"]);
   const gstKey = findKey(["gst", "gstpercent", "taxpercent", "taxrate", "tax"]);
-  const packKey = findKey(["packsize", "packing", "pkg", "pack"], ["purchase", "mrp", "rate", "cost", "gst", "tax"]);
+  const packKey = findKey(["packsize", "pack", "packing", "pkg"], ["purchase", "mrp", "rate", "cost", "gst", "tax", "unit", "qty", "quantity", "extra", "stock"]);
   const batchKey = findKey(["batch", "batchno", "batchnumber", "lot"]);
   const expiryKey = findKey(["expiry", "expirydate", "exp", "expdate"]);
   const mrpKey = findKey(["mrp", "maxretailprice", "retailprice", "packmrp", "sellingprice"], ["purchase", "cost", "prate"]);
@@ -429,7 +460,7 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
   const qtyPacksKey = findKey(["qtypacks", "qtyparks", "packsqty", "qty", "quantity", "packs"], ["extra", "loose", "free", "bonus", "packsize", "packing", "pkg", "size"]);
   const extraQtyKey = findKey(["extraqty", "qtyextra", "looseqty", "freeqty", "extraunits", "extra", "loose"], ["packsize"]);
   const stockKey = findKey(["stockbaseunits", "baseunits", "totalunits", "totalstock", "stock"], ["extra", "loose", "packsize"]);
-  const unitKey = findKey(["unit", "units", "uom", "sellingunit", "baseunit"]);
+  const unitKey = findKey(["unit", "units", "uom", "sellingunit", "baseunit", "strength", "productsize", "size"], ["pack", "qty", "quantity", "extra", "stock", "total", "min"]);
   const rackKey = findKey(["rackno", "shelfno", "rack", "shelf", "location"], ["box", "bin"]);
   const boxKey = findKey(["boxno", "binno", "box", "bin"], ["rack", "shelf"]);
 
@@ -446,6 +477,7 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
     const company = mfrKey ? String(row[mfrKey] ?? "").trim() : "";
     const drugName = drugKey ? String(row[drugKey] ?? "").trim() : "";
     const type = typeKey ? String(row[typeKey] ?? "").trim() : "";
+    const category = categoryKey ? String(row[categoryKey] ?? "").trim() : "";
     const hsn = hsnKey ? normalizeHsnCode(row[hsnKey]) : "";
     const batch = batchKey ? String(row[batchKey] ?? "").trim() : "";
     const expiry = expiryKey ? normalizeExpiryDate(row[expiryKey]) : "";
@@ -471,6 +503,7 @@ export async function parseMedicineExcelFile(file: File): Promise<ParsedImportRo
         company,
         drugName,
         type,
+        category,
         hsn,
         pack,
         batch,
@@ -539,9 +572,10 @@ export function parseMedicinePastedText(rawText: string): ParsedImportRow[] {
   const dateIdx = isHeader ? findIdx(["supplierdate", "invoicedate", "billdate", "date"]) : -1;
   const mfrIdx = isHeader ? findIdx(["manufacturer", "mfr", "company", "mfg", "brand", "make"]) : -1;
   const drugIdx = isHeader ? findIdx(["drugname", "composition", "drugnamecomposition", "generic", "genericname", "salt"]) : -1;
-  const typeIdx = isHeader ? findIdx(["type", "types", "dosageform", "form", "medicinetype"]) : -1;
+  const typeIdx = isHeader ? findIdx(["types", "type", "dosageform", "form", "medicinetype"], ["category", "gst", "tax"]) : -1;
+  const categoryIdx = isHeader ? findIdx(["category", "cat", "productcategory"]) : -1;
   const hsnIdx = isHeader ? findIdx(["hsn", "hsncode", "hsnsac", "sac"]) : -1;
-  const packIdx = isHeader ? findIdx(["packsize", "packing", "pkg", "pack"], ["purchase", "mrp", "rate", "cost", "gst", "tax"]) : -1;
+  const packIdx = isHeader ? findIdx(["packsize", "pack", "packing", "pkg"], ["purchase", "mrp", "rate", "cost", "gst", "tax", "unit", "qty", "quantity", "extra", "stock"]) : -1;
   const batchIdx = isHeader ? findIdx(["batch", "batchno", "batchnumber", "lot"]) : -1;
   const expIdx = isHeader ? findIdx(["expiry", "expirydate", "exp", "expdate"]) : -1;
   const mrpIdx = isHeader ? findIdx(["mrp", "maxretailprice", "retailprice", "packmrp", "price"], ["purchase", "cost", "prate"]) : -1;
@@ -550,7 +584,7 @@ export function parseMedicinePastedText(rawText: string): ParsedImportRow[] {
   const qtyPacksIdx = isHeader ? findIdx(["qtypacks", "qtyparks", "packsqty", "qty", "quantity", "packs"], ["extra", "loose", "free", "bonus", "packsize", "packing", "pkg", "size"]) : -1;
   const extraQtyIdx = isHeader ? findIdx(["extraqty", "qtyextra", "looseqty", "freeqty", "extraunits", "extra", "loose"], ["packsize"]) : -1;
   const stockIdx = isHeader ? findIdx(["stockbaseunits", "baseunits", "totalunits", "totalstock", "stock"], ["extra", "loose", "packsize"]) : -1;
-  const unitIdx = isHeader ? findIdx(["unit", "units", "uom", "sellingunit", "baseunit"]) : -1;
+  const unitIdx = isHeader ? findIdx(["unit", "units", "uom", "sellingunit", "baseunit", "strength", "productsize", "size"], ["pack", "qty", "quantity", "extra", "stock", "total", "min"]) : -1;
   const rackIdx = isHeader ? findIdx(["rackno", "shelfno", "rack", "shelf", "location"], ["box", "bin"]) : -1;
   const boxIdx = isHeader ? findIdx(["boxno", "binno", "box", "bin"], ["rack", "shelf"]) : -1;
 
@@ -567,6 +601,7 @@ export function parseMedicinePastedText(rawText: string): ParsedImportRow[] {
     const company = mfrIdx !== -1 ? cols[mfrIdx] || "" : "";
     const drugName = drugIdx !== -1 ? cols[drugIdx] || "" : "";
     const type = typeIdx !== -1 ? cols[typeIdx] || "" : "";
+    const category = categoryIdx !== -1 ? cols[categoryIdx] || "" : "";
     const hsn = hsnIdx !== -1 ? normalizeHsnCode(cols[hsnIdx]) : "";
     const pack = packIdx !== -1 ? cols[packIdx] || "" : "";
     const batch = batchIdx !== -1 ? cols[batchIdx] || "" : "";
@@ -591,6 +626,7 @@ export function parseMedicinePastedText(rawText: string): ParsedImportRow[] {
         company,
         drugName,
         type,
+        category,
         hsn,
         pack,
         batch,

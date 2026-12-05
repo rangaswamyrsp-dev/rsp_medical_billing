@@ -19,11 +19,90 @@ export type PackInfo = {
 };
 
 export type MedicinePackInput = {
-  pack?: string | null;
+  pack?: number | string | null;
   unit?: string | null;
   units?: string | null;
   type?: string | null;
 };
+
+/**
+ * Formats `medicines.units` strictly for Unit column display.
+ * Never falls back to `medicines.type` (so Tablet/Syrup/Capsule never appear in the Unit column).
+ */
+export function formatMedicineUnitDisplay(units?: string | null): string {
+  const clean = (units ?? "").trim();
+  return clean || "—";
+}
+
+/**
+ * Helper: true when a string looks like a dosage form (Tablet, Syrup, Capsule, etc.)
+ * rather than a strength or product size (500mg, 15g, 100ml, 1L).
+ */
+export function isDosageFormKeyword(val?: string | null): boolean {
+  const clean = (val ?? "").trim().toLowerCase();
+  if (!clean) return false;
+  return /^(?:tab|tabs|tablet|tablets|cap|caps|capsule|capsules|syrup|liquid|suspension|drop|drops|inject|injection|ampoule|vial|powder|ointment|cream|gel|general products?|baby products?|face wash|strip|1 strip|bottle|tube|pack|piece)$/i.test(
+    clean
+  );
+}
+
+/**
+ * Parses `pack` into a clean positive integer (`1`, `10`, `20`, `100`, etc.).
+ * By default only accepts purely numeric integer inputs (`10`, `"10"`, `10.0`).
+ * When `allowLegacyCompound` is true (reading legacy DB rows or purchase lines),
+ * also converts legacy strings like `"10x10"` -> `100` or `"10's"` / `"10 tablets"` -> `10`.
+ */
+export function parseNumericPack(
+  val: number | string | null | undefined,
+  opts?: { allowLegacyCompound?: boolean }
+): number | undefined {
+  if (val === null || val === undefined) return undefined;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return undefined;
+    const truncated = Math.trunc(val);
+    return truncated > 0 ? truncated : undefined;
+  }
+
+  const clean = String(val).trim();
+  if (!clean) return undefined;
+
+  if (/^\d+(?:\.0+)?$/.test(clean)) {
+    const num = parseInt(clean, 10);
+    return num > 0 ? num : undefined;
+  }
+
+  if (opts?.allowLegacyCompound) {
+    const multiMatch = clean.match(/^\s*(\d+)\s*[xX*]\s*(\d+)/);
+    if (multiMatch) {
+      const product = parseInt(multiMatch[1], 10) * parseInt(multiMatch[2], 10);
+      if (product > 0) return product;
+    }
+
+    const legacyMatch = clean.match(
+      /^\s*(\d+)\s*(?:'s|s|tab|tabs|tablet|tablets|cap|caps|capsule|capsules|pc|pcs|piece|pieces|unit|units|vial|vials|amp|ampoule|ampoules)\b/i
+    );
+    if (legacyMatch) {
+      const num = parseInt(legacyMatch[1], 10);
+      if (num > 0) return num;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Strict validation for Pack UI/Excel inputs: empty is allowed (unless caller marks required),
+ * otherwise must be a positive integer (`1`, `10`, `20`, `100`). Text like `"10 tablets"` is rejected.
+ */
+export function isValidNumericPackInput(val: number | string | null | undefined): boolean {
+  if (val === null || val === undefined) return true;
+  if (typeof val === "number") {
+    return Number.isInteger(val) && val > 0;
+  }
+  const clean = String(val).trim();
+  if (!clean) return true;
+  return /^[1-9]\d*$/.test(clean);
+}
 
 /**
  * Known solid dose unit types.
@@ -56,14 +135,14 @@ const TUBE_WEIGHT_KEYWORDS = [
  * - "15GR" / "25G" with unit "g" -> 15 / 25 grams
  */
 export function parsePackInfo(
-  input: MedicinePackInput | string,
+  input: MedicinePackInput | number | string,
   defaultUnit?: string
 ): PackInfo {
   const m: MedicinePackInput =
-    typeof input === "string"
-      ? { pack: input, unit: defaultUnit }
-      : input;
-  const rawPack = (m.pack ?? "").trim();
+    typeof input === "object" && input !== null
+      ? input
+      : { pack: input, unit: defaultUnit };
+  const rawPack = m.pack !== null && m.pack !== undefined ? String(m.pack).trim() : "";
   const rawUnit = (m.unit || m.units || defaultUnit || "").trim();
   const rawType = (m.type ?? "").trim().toLowerCase();
   const combinedContext = `${rawType} ${rawUnit.toLowerCase()} ${rawPack.toLowerCase()}`;
@@ -71,19 +150,22 @@ export function parsePackInfo(
   let parsedSize = 1;
   let packLabel = "Pack";
   let unitLabel = rawUnit || "Unit";
-  let isAmbiguous = false;
+  const isAmbiguous = false;
 
-  // 1. Check compound pack pattern: "10x10", "10*10", "2x10", "1x15"
+  const directNumeric = parseNumericPack(m.pack);
   const multiPattern = /(\d+)\s*[xX*]\s*(\d+)/;
   const multiMatch = rawPack.match(multiPattern);
-  if (multiMatch) {
+
+  if (directNumeric !== undefined) {
+    parsedSize = directNumeric;
+  } else if (multiMatch) {
     const p1 = parseInt(multiMatch[1], 10);
     const p2 = parseInt(multiMatch[2], 10);
     if (p1 > 0 && p2 > 0) {
       parsedSize = p1 * p2;
     }
   } else {
-    // 2. Check volume pattern: "100ml", "200 ml", "60ml", "10ml"
+    // 2. Check legacy volume pattern: "100ml", "200 ml", "60ml", "10ml"
     const mlMatch = rawPack.match(/(\d+)\s*ml\b/i);
     if (mlMatch) {
       const ml = parseInt(mlMatch[1], 10);
@@ -97,7 +179,7 @@ export function parsePackInfo(
         packLabel = "Pack";
       }
     } else {
-      // 3. Check gram / weight pattern: "15GR", "25G", "15gm", "30g"
+      // 3. Check legacy gram / weight pattern: "15GR", "25G", "15gm", "30g"
       const gramMatch = rawPack.match(/(\d+)\s*(?:g|gm|gr|gram|grams)\b/i);
       if (gramMatch) {
         const gm = parseInt(gramMatch[1], 10);
@@ -115,7 +197,7 @@ export function parsePackInfo(
           packLabel = "Pack";
         }
       } else {
-        // 4. Check "10's", "10s", "10 Tab", "15 Caps", "10"
+        // 4. Legacy integer prefix fallback (e.g. "10's", "10 Tab")
         const numMatch = rawPack.match(/(\d+)/);
         if (numMatch) {
           const num = parseInt(numMatch[1], 10);
@@ -127,31 +209,23 @@ export function parsePackInfo(
     }
   }
 
-  // Determine standard unit label and pack label if not already assigned
+  // Keep user's explicit Unit (e.g. 500mg, 15g, 100ml, 1L).
+  // Never fall back to `type` (Tablet/Syrup/Capsule) for `unitLabel`.
   if (rawUnit) {
     unitLabel = rawUnit;
-  } else if (combinedContext.includes("cap")) {
-    unitLabel = "Capsule";
-    packLabel = "Strip";
-  } else if (combinedContext.includes("tab")) {
-    unitLabel = "Tablet";
-    packLabel = "Strip";
-  } else if (LIQUID_VOLUME_KEYWORDS.some((k) => combinedContext.includes(k))) {
-    unitLabel = parsedSize > 1 ? "ml" : "Bottle";
-    packLabel = "Bottle";
-  } else if (TUBE_WEIGHT_KEYWORDS.some((k) => combinedContext.includes(k))) {
-    unitLabel = parsedSize > 1 ? "g" : "Tube";
-    packLabel = "Tube";
-  } else if (combinedContext.includes("inject") || combinedContext.includes("vial")) {
-    unitLabel = "Vial";
-    packLabel = "Pack";
+  } else {
+    unitLabel = "Unit";
   }
 
-  // Adjust pack label for compound packs (e.g., 10x10 is a Box of 100 tablets)
-  if (multiMatch && (unitLabel.toLowerCase().includes("tab") || unitLabel.toLowerCase().includes("cap"))) {
-    packLabel = "Box";
-  } else if (parsedSize > 1 && !multiMatch && (unitLabel.toLowerCase().includes("tab") || unitLabel.toLowerCase().includes("cap"))) {
-    packLabel = "Strip";
+  // Pack container label can still reflect dosage form if provided without altering `unitLabel`
+  if (rawType && TABLET_CAPSULE_KEYWORDS.some((k) => rawType.includes(k))) {
+    packLabel = parsedSize >= 50 || multiMatch ? "Box" : "Strip";
+  } else if (rawType && LIQUID_VOLUME_KEYWORDS.some((k) => rawType.includes(k))) {
+    packLabel = "Bottle";
+  } else if (rawType && TUBE_WEIGHT_KEYWORDS.some((k) => rawType.includes(k))) {
+    packLabel = "Tube";
+  } else if (parsedSize > 1 && (unitLabel.toLowerCase().includes("tab") || unitLabel.toLowerCase().includes("cap"))) {
+    packLabel = parsedSize >= 50 || multiMatch ? "Box" : "Strip";
   }
 
   const isConvertible = parsedSize > 1;
@@ -213,16 +287,25 @@ export function calculateUnitPurchaseRate(packRate: number, packSize: number): n
  * primary: "56 Tablets"
  * breakdown: "5 Packs + 6 Tablets"
  */
+function formatUnitWord(count: number, label: string): string {
+  const clean = (label || "Unit").trim() || "Unit";
+  // Do not append "s" to measurement/strength units such as 100ml, 15g, 500mg, ml, g, mg, mcg
+  if (/\d/.test(clean) || /^(?:ml|l|g|gm|gr|mg|mcg|iu)$/i.test(clean) || clean.endsWith("s")) {
+    return clean;
+  }
+  return count === 1 ? clean : `${clean}s`;
+}
+
 export function formatStockDisplay(
   stock: number,
   packSize: number,
-  unitLabel: string = "Tablet",
+  unitLabel: string = "Unit",
   packLabel: string = "Pack"
 ): { primary: string; breakdown: string; full: string } {
   const s = Math.max(0, Number(stock) || 0);
   const size = Math.max(1, Number(packSize) || 1);
 
-  const uName = s === 1 ? unitLabel : `${unitLabel}${unitLabel.endsWith("s") ? "" : "s"}`;
+  const uName = formatUnitWord(s, unitLabel);
   const primary = `${s.toLocaleString("en-IN")} ${uName}`;
 
   if (size <= 1) {
@@ -231,8 +314,8 @@ export function formatStockDisplay(
 
   const packs = Math.floor(s / size);
   const loose = s % size;
-  const pName = packs === 1 ? packLabel : `${packLabel}${packLabel.endsWith("s") ? "" : "s"}`;
-  const lName = loose === 1 ? unitLabel : `${unitLabel}${unitLabel.endsWith("s") ? "" : "s"}`;
+  const pName = formatUnitWord(packs, packLabel);
+  const lName = formatUnitWord(loose, unitLabel);
 
   let breakdown = "";
   if (packs > 0 && loose > 0) {
@@ -253,8 +336,8 @@ export function formatStockDisplay(
 export function formatStockBreakdown(
   stock: number,
   packSize: number,
-  packLabel: string = "Strip",
-  unitLabel: string = "Tablet"
+  packLabel: string = "Pack",
+  unitLabel: string = "Unit"
 ): string {
   return formatStockDisplay(stock, packSize, unitLabel, packLabel).breakdown;
 }
@@ -287,7 +370,7 @@ export function calculateMedicineValuation(
     mrp?: number | null;
     cost?: number | null;
     new_rate?: number | null;
-    pack?: string | null;
+    pack?: number | string | null;
     unit?: string | null;
     units?: string | null;
     type?: string | null;

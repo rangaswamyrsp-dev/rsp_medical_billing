@@ -45,7 +45,11 @@ function formatBytes(bytes: number, decimals = 1) {
 function BackupPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   const tenant = useTenant();
-  const currentTenantId = tenant.id || "T001";
+  const me = useStore((s: any) => s.auth?.user);
+  const currentTenantId =
+    (tenant?.id && tenant.id !== "T001" ? tenant.id.trim() : null) ||
+    (me?.tenantId && me.tenantId !== "T001" ? me.tenantId.trim() : null) ||
+    "";
 
   // Google Drive state
   const [gUser, setGUser] = useState<GDriveUser | null>(getStoredGDriveUser());
@@ -112,7 +116,7 @@ function BackupPage() {
     const info = getLastBackupInfo(currentTenantId);
     if (info.date !== todayStr) {
       // Automatic backup needed for today
-      handleBackupNow(true).catch(() => {});
+      handleBackupNow(true).catch(() => { });
     }
   }, [gUser, currentTenantId]);
 
@@ -178,7 +182,7 @@ function BackupPage() {
 
     // Create initial backup
     setTimeout(() => {
-      handleBackupNow().catch(() => {});
+      handleBackupNow().catch(() => { });
     }, 400);
   };
 
@@ -282,24 +286,41 @@ function BackupPage() {
 
   // Safe DELETE Reset All Data
   const handleExecuteReset = async () => {
+    if (resetting) return;
+    if (!currentTenantId) {
+      toast.error("Active shop identity could not be verified. Destructive operation blocked.");
+      return;
+    }
     if (resetConfirmText.trim() !== "DELETE") {
       toast.error("Please type DELETE in all caps to confirm");
       return;
     }
     setResetting(true);
     try {
-      // 1. Delete all records matching tenant_id from Supabase
-      const { error } = await executeTenantDatabaseReset(currentTenantId);
-      if (error) {
-        toast.error(`Database reset failed: ${error}`);
+      const res = await executeTenantDatabaseReset(currentTenantId, resetConfirmText.trim());
+      if (res.error) {
+        toast.error(`Database reset failed: ${res.error}`);
+        setResetting(false);
+        return;
+      }
+      if (!res.result?.success) {
+        toast.error("Server did not confirm successful reset. Local state preserved.");
         setResetting(false);
         return;
       }
 
-      // 2. Reset local store state for current tenant
+      // Only reset local state AFTER database RPC returns confirmed success
       actions.resetTenantLocalState();
+      // Re-sync preserved shop configs cleanly
+      Promise.all([
+        actions.syncStorageSettings(currentTenantId),
+        actions.syncStorageRules(currentTenantId),
+        actions.syncGSTProfile(currentTenantId),
+      ]).catch(() => { });
 
-      toast.success(`All data for ${tenant.name} has been deleted.`);
+      toast.success(
+        `All operational data for ${tenant.name || currentTenantId} has been reset (${res.result.total_deleted} records removed).`
+      );
       setResetDialogOpen(false);
       setResetConfirmText("");
     } catch (err: any) {
@@ -481,10 +502,10 @@ function BackupPage() {
           <AlertTriangle className="h-5 w-5" /> DANGER ZONE: Reset All Data
         </div>
         <p className="text-xs text-muted-foreground leading-relaxed">
-          This permanently deletes ALL data for <strong>{tenant.name}</strong> (medicines, customers, suppliers, bills, purchases, loans, employees, attendance, salary payments, and income/expenses).
+          This permanently deletes ALL operational records for <strong>{tenant.name}</strong> (medicines, batches, barcodes, customers, suppliers, bills, purchases, returns, loans, stock adjustments, attendance, salary payments, and income/expenses).
           <br />
           <span className="font-semibold text-foreground">
-            This action cannot be undone. Your Google Drive backups will NOT be deleted.
+            Your shop identity, login accounts, subscription, settings, Global Medicine Catalogue, and Google Drive backups will NOT be deleted.
           </span>
         </p>
         <Button
@@ -639,18 +660,33 @@ function BackupPage() {
 
           <div className="space-y-3 pt-2 text-xs">
             <div className="bg-destructive/10 text-destructive p-3 rounded-lg space-y-1 font-medium">
-              <div>This includes:</div>
-              <div>• Medicines & Inventory batches</div>
-              <div>• Customers, Suppliers & Credit Loans</div>
-              <div>• Sales, Bills & Invoices</div>
-              <div>• Purchases & Supplier Invoices</div>
-              <div>• Employees, Attendance & Salary Payments</div>
-              <div>• Finance Income & Operational Expenses</div>
-              <div>• GST profile & business settings</div>
+              <div>Operational data to be permanently deleted:</div>
+              <div>• Medicines, batches, barcodes &amp; stock adjustments</div>
+              <div>• Customers, Suppliers &amp; Credit Loans / Ledgers</div>
+              <div>• Sales, Returns, Bills &amp; Invoices</div>
+              <div>• Purchases, Purchase Returns &amp; Supplier Invoices</div>
+              <div>• Operational Employee records, Attendance &amp; Salary Payments</div>
+              <div>• Finance Income, Operational Expenses &amp; Audit Logs</div>
             </div>
 
-            <div className="rounded-md border p-2.5 text-muted-foreground">
-              This action <strong>cannot be undone</strong>. Your Google Drive backup files will remain available and untouched.
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/30 p-3 text-emerald-900 dark:text-emerald-200 space-y-1">
+              <div className="font-semibold">What will remain intact:</div>
+              <div>• Shop Identity, Login Accounts &amp; Subscription Plan</div>
+              <div>• GST Profile, Rack Management Rules &amp; Data Entry Settings</div>
+              <div>• Global Medicine Catalogue &amp; Google Drive Backup files</div>
+            </div>
+
+            <div className="rounded-md border border-amber-200 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 flex items-center justify-between gap-2 text-amber-900 dark:text-amber-200">
+              <span>Recommended: download a fresh offline backup before resetting.</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleLocalDownload}
+                className="h-7 text-[11px] shrink-0 bg-background"
+              >
+                <Download className="h-3 w-3 mr-1" /> Backup
+              </Button>
             </div>
 
             <div className="space-y-1.5 pt-1">

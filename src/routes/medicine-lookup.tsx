@@ -28,7 +28,7 @@ interface VerifiedBatchDetails {
   batch: string;
   expiry: string;
   mrp: number;
-  pack?: string | null;
+  pack?: number | string | null;
   units?: string | null;
   hsn?: string | null;
   gst?: number;

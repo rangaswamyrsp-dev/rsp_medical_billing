@@ -18,19 +18,21 @@ import {
 } from "lucide-react";
 import { actions, useStore, type Medicine } from "@/lib/store";
 import { useTenant } from "@/lib/tenant";
-import { code128b, code128Rects } from "@/lib/code128";
+import { code128Layout } from "@/lib/code128";
 import {
   LABEL_PRESETS,
   DEFAULT_BARCODE_LABEL_SETTINGS,
   type BarcodeLabelSettings,
   type LabelPresetKey,
   printBarcodeLabels,
-  buildSingleLabelHtml,
+  resolveLabelContent,
   saveBarcodeSettings,
 } from "@/lib/barcode-settings";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { parsePackInfo } from "@/lib/medicine-units";
+import { filterSearchMedicines } from "@/lib/barcode-scanner";
+import { sb_searchMedicines } from "@/lib/medicines-supabase";
 
 export const Route = createFileRoute("/_app/barcode")({
   head: () => ({
@@ -42,16 +44,31 @@ export const Route = createFileRoute("/_app/barcode")({
   component: BarcodePage,
 });
 
-function BarcodeSVG({ code, height = 44 }: { code: string; height?: number }) {
-  const mods = useMemo(() => code128b(code), [code]);
-  const total = mods.reduce((n, m) => n + m.w, 0);
-  const unit = 200 / total;
-  let x = 0;
+function BarcodeSVG({
+  code,
+  height = 44,
+  fillHeight = false,
+}: {
+  code: string;
+  height?: number;
+  fillHeight?: boolean;
+}) {
+  const { mods, unit, quietWidth } = useMemo(() => code128Layout(code, 260), [code]);
+  let x = quietWidth;
   return (
-    <svg viewBox={`0 0 200 ${height}`} width="100%" height={height} xmlns="http://www.w3.org/2000/svg" shapeRendering="crispEdges">
+    <svg
+      viewBox={`0 0 260 ${height}`}
+      width="100%"
+      height={fillHeight ? "100%" : height}
+      preserveAspectRatio={fillHeight ? "none" : "xMidYMid meet"}
+      xmlns="http://www.w3.org/2000/svg"
+      shapeRendering="crispEdges"
+      className={fillHeight ? "block w-full h-full" : undefined}
+    >
+      <rect x={0} y={0} width={260} height={height} fill="#ffffff" />
       {mods.map((m, i) => {
         const w = m.w * unit;
-        const rect = m.solid ? <rect key={i} x={x} y={0} width={w} height={height} fill="#000" /> : null;
+        const rect = m.solid ? <rect key={i} x={x} y={0} width={w} height={height} fill="#000000" /> : null;
         x += w;
         return rect;
       })}
@@ -88,17 +105,29 @@ function BarcodePage() {
     }
   }, [printer.labelSettings]);
 
-  // Filtered list
-  const filteredMeds = useMemo(() => {
-    const t = q.toLowerCase().trim();
-    return meds.filter((m) => {
-      const matchesText =
-        !t ||
-        [m.name, m.company ?? "", m.batch, m.code ?? "", m.id].some((v) =>
-          v.toLowerCase().includes(t)
-        );
-      if (!matchesText) return false;
+  // Debounced Supabase fallback search for large inventories
+  useEffect(() => {
+    const raw = q.trim();
+    if (raw.length < 2 || !tenant?.id) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const { medicines: remoteMeds } = await sb_searchMedicines(tenant.id, raw);
+        if (active && remoteMeds && remoteMeds.length > 0) {
+          actions.mergeMedicines(remoteMeds);
+        }
+      } catch {}
+    }, 280);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [q, tenant?.id]);
 
+  // Filtered list using unified exact Medicine ID + partial Name/Batch/MFR search
+  const filteredMeds = useMemo(() => {
+    const textMatched = q.trim() ? filterSearchMedicines(meds, q) : meds;
+    return textMatched.filter((m) => {
       if (stockFilter === "in_stock") return (m.stock ?? 0) > 0;
       if (stockFilter === "low_stock") return (m.stock ?? 0) <= 10;
       return true;
@@ -218,17 +247,33 @@ function BarcodePage() {
     }
   };
 
+  // Execute individual single-medicine print
+  const handlePrintSingle = (medicine: Medicine) => {
+    const qty = Math.max(1, itemQuantities[medicine.id] ?? defaultCopies);
+    const result = printBarcodeLabels(
+      [{ medicine, qty }],
+      settings,
+      printer.storeName || "RSP Medical",
+      tenant.id || "T001"
+    );
+    if (result.error) {
+      toast.error(result.error);
+    } else {
+      toast.success(`Printing ${qty} label${qty > 1 ? "s" : ""} for ${medicine.name} (${medicine.code || medicine.id})`);
+    }
+  };
+
   // Sample medicine for live preview
   const sampleMed: Medicine = meds[0] || {
     id: "M001",
-    name: "PARACETAMOL 500MG TAB",
-    batch: "PCM2409",
+    name: "ACARDIS",
+    batch: "BATCH001",
     expiry: "2027-12",
-    mrp: 24.5,
+    mrp: 106.87,
     stock: 120,
     company: "Cipla",
     pack: "10 Tab",
-    code: "890123456789",
+    code: "ACA0002",
   };
 
   const selectedPresetMeta = LABEL_PRESETS.find((p) => p.key === settings.preset);
@@ -474,10 +519,10 @@ function BarcodePage() {
                     </span>
                   </div>
 
-                  {/* Quantity Per Item */}
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-[10px] text-muted-foreground">Copies:</span>
+                  {/* Quantity Per Item & Individual Print */}
+                  <div className="flex items-center justify-between pt-1 gap-1.5">
                     <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-muted-foreground">Copies:</span>
                       <Input
                         type="number"
                         min={0}
@@ -490,9 +535,22 @@ function BarcodePage() {
                             setSelectedIds((prev) => [...prev, m.id]);
                           }
                         }}
-                        className="h-7 w-16 text-center text-xs font-semibold px-1"
+                        className="h-7 w-14 text-center text-xs font-semibold px-1"
                       />
                     </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2 text-[11px] gap-1"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handlePrintSingle(m);
+                      }}
+                      title={`Print label(s) for ${m.name} (${code})`}
+                    >
+                      <Printer className="h-3 w-3" /> Print
+                    </Button>
                   </div>
                 </div>
               </Card>
@@ -615,26 +673,60 @@ function BarcodePage() {
                 </div>
               </div>
 
-              {/* Custom Store Header */}
-              <div className="space-y-1.5">
-                <Label className="text-xs font-semibold">4. Pharmacy Name on Label</Label>
-                <Input
-                  placeholder={printer.storeName || "RSP Medical Store"}
-                  value={settings.customStoreName}
-                  onChange={(e) => updateSetting("customStoreName", e.target.value)}
-                  className="h-8 text-xs"
-                />
+              {/* Custom Store Header & Font Size */}
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2 space-y-1.5">
+                  <Label className="text-xs font-semibold">4. Medical Store Name</Label>
+                  <Input
+                    placeholder={printer.storeName || "RSP Medical Store"}
+                    value={settings.customStoreName}
+                    onChange={(e) => updateSetting("customStoreName", e.target.value)}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-semibold">Text Size</Label>
+                  <Select
+                    value={settings.fontSize}
+                    onValueChange={(v: "sm" | "md" | "lg") => updateSetting("fontSize", v)}
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="sm">Compact</SelectItem>
+                      <SelectItem value="md">Standard</SelectItem>
+                      <SelectItem value="lg">Large</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
 
-              {/* Content Toggles */}
+              {/* Content Toggles — all 8 dynamic elements (Medicine ID mandatory) */}
               <div className="space-y-2 pt-1 border-t">
                 <Label className="text-xs font-semibold">5. Elements to Print</Label>
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <label className="flex items-center justify-between p-2 rounded border hover:bg-muted/40 cursor-pointer">
-                    <span>Store Name</span>
+                    <span>Medical Store Name</span>
                     <Switch
                       checked={settings.showStoreName}
                       onCheckedChange={(v) => updateSetting("showStoreName", v)}
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between p-2 rounded border bg-muted/30 cursor-not-allowed" title="Medicine ID is mandatory for barcode identification">
+                    <span className="flex items-center gap-1">
+                      <span>Medicine ID</span>
+                      <Badge variant="outline" className="text-[9px] px-1 py-0">Required</Badge>
+                    </span>
+                    <Switch checked={true} disabled />
+                  </label>
+
+                  <label className="flex items-center justify-between p-2 rounded border hover:bg-muted/40 cursor-pointer">
+                    <span>Medicine Name</span>
+                    <Switch
+                      checked={settings.showMedicineName}
+                      onCheckedChange={(v) => updateSetting("showMedicineName", v)}
                     />
                   </label>
 
@@ -663,7 +755,7 @@ function BarcodePage() {
                   </label>
 
                   <label className="flex items-center justify-between p-2 rounded border hover:bg-muted/40 cursor-pointer">
-                    <span>Packing Info</span>
+                    <span>Pack Size</span>
                     <Switch
                       checked={settings.showPacking}
                       onCheckedChange={(v) => updateSetting("showPacking", v)}
@@ -671,82 +763,114 @@ function BarcodePage() {
                   </label>
 
                   <label className="flex items-center justify-between p-2 rounded border hover:bg-muted/40 cursor-pointer">
-                    <span>Barcode Digits</span>
+                    <span>GST (%)</span>
                     <Switch
-                      checked={settings.showCodeText}
-                      onCheckedChange={(v) => updateSetting("showCodeText", v)}
+                      checked={settings.showGst}
+                      onCheckedChange={(v) => updateSetting("showGst", v)}
                     />
                   </label>
                 </div>
+                <p className="text-[11px] text-muted-foreground leading-snug">
+                  CODE128 encodes ONLY the Medicine ID. Disabled elements collapse cleanly so the barcode expands to fill remaining space.
+                </p>
               </div>
             </div>
 
-            {/* Right: Live Label Preview */}
-            <div className="flex flex-col items-center justify-center p-4 bg-muted/30 border rounded-xl">
-              <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-1.5">
-                <Eye className="h-4 w-4 text-primary" /> Live 1:1 Label Preview
-              </div>
+            {/* Right: Live 1:1 Label Preview matching actual print output */}
+            {(() => {
+              const previewContent = resolveLabelContent(
+                sampleMed,
+                { ...settings, showCodeText: true },
+                printer.storeName || "RSP MEDICAL",
+              );
+              // Proportional mm-to-px scale (exact aspect ratio of widthMm × heightMm)
+              const pxPerMm = Math.min(270 / Math.max(20, settings.widthMm), 165 / Math.max(15, settings.heightMm));
+              const ptToPreviewPx = (pt: number) => `${(pt * 0.352778 * pxPerMm).toFixed(2)}px`;
+              const padVPx = `${(Math.max(0.5, Math.min(1.5, settings.heightMm <= 18 ? 0.5 : (settings.marginMm || 1))) * pxPerMm).toFixed(1)}px`;
+              const padHPx = `${(Math.max(0.8, Math.min(2.0, settings.widthMm <= 30 ? 0.8 : (settings.marginMm || 1.2))) * pxPerMm).toFixed(1)}px`;
 
-              {/* Visual Label Box */}
-              <div
-                className="bg-white text-black shadow-lg rounded border border-gray-300 p-2 flex flex-col justify-between text-center overflow-hidden transition-all"
-                style={{
-                  width: `${Math.min(260, settings.widthMm * 5)}px`,
-                  minHeight: `${Math.min(160, settings.heightMm * 5)}px`,
-                }}
-              >
-                {settings.showStoreName && (
-                  <div className="text-[10px] font-bold uppercase tracking-wider truncate text-gray-800">
-                    {settings.customStoreName.trim() || printer.storeName || "RSP MEDICAL"}
+              return (
+                <div className="flex flex-col items-center justify-center p-4 bg-muted/30 border rounded-xl">
+                  <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-1.5">
+                    <Eye className="h-4 w-4 text-primary" /> Live 1:1 Label Preview
                   </div>
-                )}
 
-                <div className="font-bold text-xs leading-tight truncate my-0.5 text-gray-950">
-                  {sampleMed.name}
-                </div>
+                  {/* Visual Label Box — exact proportional scale & 3-section dynamic flex layout */}
+                  <div
+                    className="bg-white text-black shadow-lg border border-gray-300 overflow-hidden transition-all flex flex-col items-center justify-between text-center"
+                    style={{
+                      width: `${(settings.widthMm * pxPerMm).toFixed(1)}px`,
+                      height: `${(settings.heightMm * pxPerMm).toFixed(1)}px`,
+                      padding: `${padVPx} ${padHPx}`,
+                      gap: `${(0.3 * pxPerMm).toFixed(1)}px`,
+                    }}
+                  >
+                    {/* TOP SECTION */}
+                    {previewContent.hasTopSection && (
+                      <div className="w-full flex flex-col items-center shrink-0" style={{ gap: `${(0.15 * pxPerMm).toFixed(1)}px` }}>
+                        {previewContent.storeName && (
+                          <div
+                            className="w-full font-bold uppercase truncate leading-[1.08]"
+                            style={{ fontSize: ptToPreviewPx(previewContent.storeFontPt), letterSpacing: "0.25px" }}
+                            title={previewContent.storeName}
+                          >
+                            {previewContent.storeName}
+                          </div>
+                        )}
+                        {previewContent.topMetaText && (
+                          <div
+                            className="w-full font-medium truncate leading-[1.08] text-gray-800"
+                            style={{ fontSize: ptToPreviewPx(previewContent.metaFontPt) }}
+                          >
+                            {previewContent.topMetaText}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
-                {/* Graphic Code */}
-                <div className="my-1 flex flex-col items-center justify-center">
-                  {settings.barcodeType === "qr" ? (
-                    <div className="p-1 bg-white border border-gray-200 rounded">
-                      <QrCode className="h-14 w-14 text-black" />
+                    {/* MIDDLE SECTION: Large barcode expanding dynamically */}
+                    <div className="w-full flex-1 min-h-0 flex items-center justify-center bg-white">
+                      {settings.barcodeType === "qr" ? (
+                        <QrCode className="h-full max-h-14 w-auto text-black" />
+                      ) : (
+                        <BarcodeSVG code={previewContent.medicineCode} height={64} fillHeight />
+                      )}
                     </div>
-                  ) : (
-                    <div className="w-full px-1">
-                      <BarcodeSVG code={sampleMed.code || sampleMed.id} height={28} />
-                    </div>
-                  )}
 
-                  {settings.showCodeText && (
-                    <div className="font-mono text-[10px] font-bold tracking-wider mt-0.5">
-                      {sampleMed.code || sampleMed.id}
+                    {/* BOTTOM SECTION: Mandatory Medicine ID + optional Name & MRP/Pack/GST */}
+                    <div className="w-full flex flex-col items-center shrink-0" style={{ gap: `${(0.15 * pxPerMm).toFixed(1)}px` }}>
+                      <div
+                        className="w-full font-mono font-bold truncate leading-[1.08]"
+                        style={{ fontSize: ptToPreviewPx(previewContent.codeFontPt), letterSpacing: "0.5px" }}
+                      >
+                        {previewContent.medicineCode}
+                      </div>
+                      {previewContent.medicineName && (
+                        <div
+                          className="w-full font-bold uppercase truncate leading-[1.08]"
+                          style={{ fontSize: ptToPreviewPx(previewContent.nameFontPt) }}
+                          title={previewContent.medicineName}
+                        >
+                          {previewContent.medicineName}
+                        </div>
+                      )}
+                      {previewContent.bottomMetaText && (
+                        <div
+                          className="w-full font-semibold truncate leading-[1.08] text-gray-900"
+                          style={{ fontSize: ptToPreviewPx(previewContent.metaFontPt) }}
+                        >
+                          {previewContent.bottomMetaText}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-
-                {/* Footer details */}
-                <div className="text-[10px] leading-tight text-gray-700">
-                  <div className="truncate">
-                    {[
-                      settings.showBatch && `B:${sampleMed.batch}`,
-                      settings.showExpiry && `EXP:${sampleMed.expiry}`,
-                      settings.showPacking && `PK:${sampleMed.pack}`,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
                   </div>
-                  {settings.showMrp && (
-                    <div className="font-bold text-xs text-black mt-0.5">
-                      MRP ₹{sampleMed.mrp.toFixed(2)}
-                    </div>
-                  )}
-                </div>
-              </div>
 
-              <div className="text-[11px] text-muted-foreground mt-4 text-center">
-                Dimensions: <strong>{settings.widthMm}mm × {settings.heightMm}mm</strong> ({settings.columns} across)
-              </div>
-            </div>
+                  <div className="text-[11px] text-muted-foreground mt-4 text-center">
+                    Dimensions: <strong>{settings.widthMm}mm × {settings.heightMm}mm</strong> ({settings.columns} across)
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <DialogFooter className="mt-4">

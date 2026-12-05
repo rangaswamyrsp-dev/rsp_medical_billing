@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   Minus, Square, Copy, X, Receipt, RefreshCw, Terminal, LogOut,
   Printer, Search, Pill, Truck, ZoomIn, ZoomOut, Maximize2, FileText,
@@ -31,6 +31,7 @@ declare global {
 
 export function AppTitleBar() {
   const navigate = useNavigate();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [isMaximized, setIsMaximized] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const isElectron = typeof window !== "undefined" && Boolean(window.electronAPI?.isElectron);
@@ -38,7 +39,7 @@ export function AppTitleBar() {
   useEffect(() => {
     if (!isElectron || !window.electronAPI) return;
 
-    window.electronAPI.isMaximized().then(setIsMaximized).catch(() => {});
+    window.electronAPI.isMaximized().then(setIsMaximized).catch(() => { });
 
     window.electronAPI.onMaximizeChange((max) => {
       setIsMaximized(max);
@@ -69,6 +70,18 @@ export function AppTitleBar() {
         el.select();
       }
     }, 60);
+  };
+
+  const handleOpenLiveOrder = () => {
+    if (pathname === "/login") {
+      return;
+    }
+    if (pathname && pathname !== "/live-order") {
+      try {
+        sessionStorage.setItem("rsp_live_order_return_to", pathname);
+      } catch {}
+    }
+    navigate({ to: "/live-order" });
   };
 
   const menuItemClass =
@@ -215,6 +228,8 @@ export function AppTitleBar() {
                 <button type="button" className={menuTriggerClass}>
                   Help
                 </button>
+
+
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className={dropdownContentClass}>
                 <DropdownMenuItem
@@ -240,6 +255,24 @@ export function AppTitleBar() {
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
+
+            <button
+              type="button"
+              onClick={handleOpenLiveOrder}
+              className={
+                pathname === "/live-order"
+                  ? "px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 cursor-pointer outline-none transition-colors whitespace-nowrap shrink-0"
+                  : `${menuTriggerClass} whitespace-nowrap shrink-0`
+              }
+              title="Open Live Order inside RSP MediBill"
+            >
+              Live Order
+            </button>
+
+
+            <button type="button" className={menuTriggerClass}>
+              Whatsapp
+            </button>
           </div>
         </div>
 

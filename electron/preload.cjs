@@ -25,4 +25,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   toggleDevTools: () => ipcRenderer.send('window-devtools'),
   exit: () => ipcRenderer.send('window-exit'),
   retryStartup: () => ipcRenderer.send('retry-startup'),
+
+  liveOrder: {
+    open: (bounds) => ipcRenderer.invoke('live-order-open', bounds),
+    setBounds: (bounds) => ipcRenderer.invoke('live-order-set-bounds', bounds),
+    hide: () => ipcRenderer.invoke('live-order-hide'),
+    goBack: () => ipcRenderer.invoke('live-order-go-back'),
+    goForward: () => ipcRenderer.invoke('live-order-go-forward'),
+    reload: () => ipcRenderer.invoke('live-order-reload'),
+    getState: () => ipcRenderer.invoke('live-order-get-state'),
+    onStateChange: (cb) => {
+      const listener = (_e, state) => cb(state);
+      ipcRenderer.on('live-order-state', listener);
+      return () => ipcRenderer.removeListener('live-order-state', listener);
+    },
+  },
 });

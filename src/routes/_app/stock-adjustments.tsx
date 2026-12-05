@@ -27,6 +27,8 @@ import { useTenant } from "@/lib/tenant";
 import { daysToExpiry } from "@/lib/expiry";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { filterSearchMedicines } from "@/lib/barcode-scanner";
+import { sb_searchMedicines } from "@/lib/medicines-supabase";
 
 export const Route = createFileRoute("/_app/stock-adjustments")({
   head: () => ({ meta: [{ title: "Stock Adjustment · RSP Medical Billing" }] }),
@@ -135,18 +137,30 @@ export function StockAdjustmentsPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [medicines]);
 
-  // Filtered Medicines for Worksheet
-  const filteredMeds = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
+  // Debounced Supabase fallback search for exact Medicine IDs / large inventories
+  useEffect(() => {
+    const raw = searchQuery.trim();
+    if (raw.length < 2 || !tenantId || tenantId === "default") return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const { medicines: remoteMeds } = await sb_searchMedicines(tenantId, raw);
+        if (active && remoteMeds && remoteMeds.length > 0) {
+          actions.mergeMedicines(remoteMeds);
+        }
+      } catch {}
+    }, 280);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, tenantId]);
 
-    return medicines.filter((m) => {
-      // 1. Medicine Name / Batch / Manufacturer Search
-      if (q) {
-        const nameMatch = m.name.toLowerCase().includes(q);
-        const batchMatch = m.batch ? m.batch.toLowerCase().includes(q) : false;
-        const compMatch = m.company ? m.company.toLowerCase().includes(q) : false;
-        if (!nameMatch && !batchMatch && !compMatch) return false;
-      }
+  // Filtered Medicines for Worksheet (supports exact Medicine ID + partial Name / Batch / MFR)
+  const filteredMeds = useMemo(() => {
+    const baseList = searchQuery.trim() ? filterSearchMedicines(medicines, searchQuery) : medicines;
+
+    return baseList.filter((m) => {
 
       // 2. Manufacturer Filter
       if (manufacturerFilter !== "all") {
@@ -962,7 +976,7 @@ export function StockAdjustmentsPage() {
 
                           {/* 5. Pack */}
                           <TableCell className="text-muted-foreground font-mono text-[11px]">
-                            {med.pack || "1's"}
+                            {med.pack ?? "—"}
                           </TableCell>
 
                           {/* 6. Batch */}

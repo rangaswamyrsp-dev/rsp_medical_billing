@@ -11,9 +11,10 @@
 
 import { supabase } from "@/lib/supabase";
 import { ensureShopSupabaseSession } from "@/lib/shop-auth-supabase";
-import { type CatalogueMedicine, searchCatalogueMedicines } from "@/lib/catalogue-supabase";
+import { type CatalogueMedicine, getLocalCatalogueCache, searchCatalogueMedicines } from "@/lib/catalogue-supabase";
 import { actions, useStore, type AuditEntry } from "@/lib/store";
-import { resolveSmartStorageLocation } from "@/lib/storage-service";
+import { findMatchingMedicine, resolveExistingMedicineStorageLocation } from "@/lib/medicines-supabase";
+import { parsePackInfo, parseNumericPack, calculateStock } from "@/lib/medicine-units";
 import type { Medicine } from "@/data/medicines";
 import * as XLSX from "xlsx";
 
@@ -22,15 +23,34 @@ import * as XLSX from "xlsx";
 export interface ShopDataEntrySettings {
   show_code: boolean;
   show_name: boolean;
+  edit_name: boolean;
+  require_name: boolean;
   show_manufacturer: boolean;
   edit_manufacturer: boolean;
+  require_manufacturer: boolean;
+  show_composition: boolean;
+  edit_composition: boolean;
+  require_composition: boolean;
   show_type: boolean;
   edit_type: boolean;
+  require_type: boolean;
+  show_dosage_form: boolean;
+  edit_dosage_form: boolean;
+  require_dosage_form: boolean;
   show_category: boolean;
   edit_category: boolean;
   show_hsn: boolean;
   edit_hsn: boolean;
   require_hsn: boolean;
+  show_gst: boolean;
+  edit_gst: boolean;
+  require_gst: boolean;
+  show_supplier: boolean;
+  edit_supplier: boolean;
+  require_supplier: boolean;
+  show_invoice_no: boolean;
+  edit_invoice_no: boolean;
+  require_invoice_no: boolean;
   show_batch: boolean;
   edit_batch: boolean;
   require_batch: boolean;
@@ -39,6 +59,10 @@ export interface ShopDataEntrySettings {
   require_expiry: boolean;
   show_pack: boolean;
   edit_pack: boolean;
+  require_pack: boolean;
+  show_pack_unit: boolean;
+  edit_pack_unit: boolean;
+  require_pack_unit: boolean;
   show_cost: boolean;
   edit_cost: boolean;
   require_cost: boolean;
@@ -53,20 +77,43 @@ export interface ShopDataEntrySettings {
   require_strength: boolean;
   show_extra_qty: boolean;
   edit_extra_qty: boolean;
+  require_extra_qty: boolean;
+  show_image: boolean;
+  edit_image: boolean;
+  require_image: boolean;
 }
 
 export const DEFAULT_DATA_ENTRY_SETTINGS: ShopDataEntrySettings = {
   show_code: true,
   show_name: true,
+  edit_name: false,
+  require_name: true,
   show_manufacturer: true,
   edit_manufacturer: true,
+  require_manufacturer: false,
+  show_composition: true,
+  edit_composition: false,
+  require_composition: false,
   show_type: true,
-  edit_type: true,
+  edit_type: false,
+  require_type: false,
+  show_dosage_form: true,
+  edit_dosage_form: false,
+  require_dosage_form: false,
   show_category: true,
   edit_category: true,
   show_hsn: true,
   edit_hsn: true,
   require_hsn: false,
+  show_gst: true,
+  edit_gst: true,
+  require_gst: false,
+  show_supplier: true,
+  edit_supplier: true,
+  require_supplier: false,
+  show_invoice_no: true,
+  edit_invoice_no: true,
+  require_invoice_no: false,
   show_batch: true,
   edit_batch: true,
   require_batch: true,
@@ -74,7 +121,11 @@ export const DEFAULT_DATA_ENTRY_SETTINGS: ShopDataEntrySettings = {
   edit_expiry: true,
   require_expiry: true,
   show_pack: true,
-  edit_pack: true,
+  edit_pack: false,
+  require_pack: false,
+  show_pack_unit: true,
+  edit_pack_unit: false,
+  require_pack_unit: false,
   show_cost: true,
   edit_cost: true,
   require_cost: true,
@@ -85,10 +136,14 @@ export const DEFAULT_DATA_ENTRY_SETTINGS: ShopDataEntrySettings = {
   edit_quantity: true,
   require_quantity: true,
   show_strength: true,
-  edit_strength: true,
+  edit_strength: false,
   require_strength: false,
   show_extra_qty: true,
   edit_extra_qty: true,
+  require_extra_qty: false,
+  show_image: true,
+  edit_image: true,
+  require_image: false,
 };
 
 // ── 2. Settings API ──────────────────────────────────────────────────────────
@@ -148,15 +203,40 @@ export async function saveShopDataEntrySettings(
 
     const sessionUid = sessionCheck.uid;
 
-    const { error } = await supabase.from("shop_data_entry_settings").upsert(
-      {
-        tenant_id: cleanId,
-        settings,
-        updated_by: sessionUid || null,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "tenant_id" }
-    );
+    // Safe JSONB merge: try RPC fn_update_shop_data_entry_settings first,
+    // fallback to fetching existing remote JSONB and merging unrelated keys.
+    let error: any = null;
+    try {
+      const rpcRes = await supabase.rpc("fn_update_shop_data_entry_settings", {
+        p_tenant_id: cleanId,
+        p_patch: settings,
+      });
+      if (rpcRes.error) {
+        throw rpcRes.error;
+      }
+    } catch {
+      const { data: existingRow } = await supabase
+        .from("shop_data_entry_settings")
+        .select("settings")
+        .eq("tenant_id", cleanId)
+        .maybeSingle();
+
+      const mergedSettings =
+        existingRow?.settings && typeof existingRow.settings === "object"
+          ? { ...existingRow.settings, ...settings }
+          : settings;
+
+      const upsertRes = await supabase.from("shop_data_entry_settings").upsert(
+        {
+          tenant_id: cleanId,
+          settings: mergedSettings,
+          updated_by: sessionUid || null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "tenant_id" }
+      );
+      error = upsertRes.error;
+    }
 
     if (error) {
       // Check if table missing in Supabase schema cache or permission denied
@@ -596,6 +676,638 @@ export async function searchCatalogueByBrandName(
 // Alias for existing callers
 export const intelligentSearchCatalogue = searchCatalogueByBrandName;
 
+// ── 4B. Multi-Field Smart Catalogue Search (Medicine Master Redesign) ────────
+
+export interface SmartCatalogueSearchResult {
+  results: CatalogueMedicine[];
+  suggestion: string | null;
+  bestMatchType: "exact" | "prefix" | "partial" | "fuzzy" | null;
+  bestMatchReason: "Exact Match" | "Best Match" | "Did you mean?" | null;
+}
+
+const SMART_SEARCH_CACHE_TTL_MS = 120_000;
+const SMART_SEARCH_CACHE_MAX_ENTRIES = 60;
+const smartSearchCache = new Map<
+  string,
+  { expiresAt: number; payload: SmartCatalogueSearchResult }
+>();
+
+export function clearSmartSearchCache() {
+  smartSearchCache.clear();
+}
+
+/**
+ * Resolves actual Catalogue MRP from public.medicine_catalogue.mrp_inr.
+ * Handles numeric values and string-serialized numbers safely.
+ * Returns null if unavailable, zero, or invalid. Never fabricates a fallback MRP.
+ */
+export function resolveCatalogueMrp(
+  med: { mrp_inr?: number | string | null; mrp?: number | string | null } | null | undefined
+): number | null {
+  if (!med) return null;
+  const raw =
+    med.mrp_inr !== undefined && med.mrp_inr !== null && med.mrp_inr !== ""
+      ? med.mrp_inr
+      : med.mrp;
+  if (raw === undefined || raw === null || raw === "") {
+    return null;
+  }
+  const numericVal =
+    typeof raw === "number"
+      ? raw
+      : Number(String(raw).replace(/[₹,\sINR]/gi, "").trim());
+  if (!Number.isFinite(numericVal) || numericVal <= 0) return null;
+  return Number(numericVal.toFixed(2));
+}
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * Formats canonical YYYY-MM expiry string (e.g. "2027-11") to display label ("Nov 2027").
+ */
+export function formatMonthYearLabel(yearMonth: string | null | undefined): string {
+  const clean = String(yearMonth || "").trim();
+  const match = clean.match(/^(\d{4})-(0[1-9]|1[0-2])(?:-\d{2})?$/);
+  if (!match) return "";
+  const year = match[1];
+  const monthIdx = Number(match[2]) - 1;
+  return `${SHORT_MONTHS[monthIdx]} ${year}`;
+}
+
+/**
+ * Normalizes a 2-digit or 4-digit year string (e.g. "27" -> 2027) using 20xx rule.
+ */
+export function normalizeTwoDigitYear(yearInput: string): {
+  year: number | null;
+  error: string | null;
+} {
+  const clean = String(yearInput || "").trim();
+  if (!clean) return { year: null, error: "Expiry year is required." };
+  if (!/^\d{2,4}$/.test(clean) || clean.length === 3) {
+    return { year: null, error: "Enter a 2-digit (e.g. 27) or 4-digit year (e.g. 2027)." };
+  }
+  let fullYear = Number(clean);
+  if (clean.length === 2) {
+    fullYear = 2000 + fullYear;
+  }
+  if (!Number.isInteger(fullYear) || fullYear < 2000 || fullYear > 2099) {
+    return { year: null, error: "Expiry year must be between 2000 and 2099." };
+  }
+  return { year: fullYear, error: null };
+}
+
+/**
+ * Builds canonical YYYY-MM expiry string from separate month + year inputs.
+ */
+export function buildExpiryYearMonth(
+  monthInput: string | number,
+  yearInput: string
+): { value: string | null; resolvedYear: number | null; error: string | null } {
+  const monthNum = Number(String(monthInput || "").trim());
+  if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > 12) {
+    return { value: null, resolvedYear: null, error: "Select a valid expiry month (01–12)." };
+  }
+  const yr = normalizeTwoDigitYear(yearInput);
+  if (yr.error || yr.year === null) {
+    return { value: null, resolvedYear: null, error: yr.error };
+  }
+  const mm = String(monthNum).padStart(2, "0");
+  return { value: `${yr.year}-${mm}`, resolvedYear: yr.year, error: null };
+}
+
+/**
+ * Multi-field smart DSA ranking across public.medicine_catalogue:
+ * 1. Exact match (case-insensitive)
+ * 2. Prefix match
+ * 3. Word-based match
+ * 4. Partial match across name, generic/composition, strength, dosage form,
+ *    manufacturer, marketing company, company_name, medicine_id, pack size/unit
+ * 5. Typo-tolerant Levenshtein matching with spelling suggestion (e.g. Paracetmol -> Paracetamol)
+ */
+export function rankCatalogueSmartDSA(
+  candidates: CatalogueMedicine[],
+  rawQuery: string,
+  limit = 20
+): SmartCatalogueSearchResult {
+  const cleanRaw = rawQuery.trim().slice(0, 100);
+  const query = cleanRaw.toLowerCase();
+  if (!query) {
+    return { results: [], suggestion: null, bestMatchType: null, bestMatchReason: null };
+  }
+
+  const safeLimit = Math.min(25, Math.max(1, Number(limit) || 20));
+  const queryTokens = query.split(/\s+/).filter(Boolean);
+  const scored: Array<{
+    item: CatalogueMedicine;
+    score: number;
+    matchType: "exact" | "prefix" | "partial" | "fuzzy";
+    matchedTypoSuggestion?: string;
+  }> = [];
+  const seenIds = new Set<string>();
+
+  for (const item of candidates) {
+    if (!item || item.is_deleted || item.is_active === false) continue;
+    const dedupeKey = item.medicine_id || `${item.brand_name}-${item.strength}-${item.pack_size}`;
+    if (seenIds.has(dedupeKey)) continue;
+    seenIds.add(dedupeKey);
+
+    const brand = (item.brand_name || "").toLowerCase().trim();
+    const medId = (item.medicine_id || "").toLowerCase().trim();
+    const comp = (item.drug_composition || "").toLowerCase().trim();
+    const strength = (item.strength || "").toLowerCase().trim();
+    const dosage = (item.dosage_form || item.types || "").toLowerCase().trim();
+    const mfr = (item.manufacturer || "").toLowerCase().trim();
+    const mkt = (item.marketing_company || "").toLowerCase().trim();
+    const compName = (item.company_name || "").toLowerCase().trim();
+    const packSz = (item.pack_size || "").toLowerCase().trim();
+    const packUt = (item.pack_unit || "").toLowerCase().trim();
+    const tclass = (item.therapeutic_class || "").toLowerCase().trim();
+    const combined = `${brand} ${comp} ${strength} ${dosage} ${mfr} ${mkt} ${compName} ${medId} ${packSz} ${packUt} ${tclass}`.trim();
+
+    let score = 0;
+    let matchType: "exact" | "prefix" | "partial" | "fuzzy" = "partial";
+    let typoSuggestion: string | undefined;
+
+    if (medId && medId === query) {
+      score = 1200;
+      matchType = "exact";
+    } else if (brand && brand === query) {
+      score = 1100;
+      matchType = "exact";
+    } else if (comp && comp === query) {
+      score = 1020;
+      matchType = "exact";
+    } else if (brand && brand.startsWith(query)) {
+      score = 900 + (query.length / Math.max(1, brand.length)) * 50;
+      matchType = "prefix";
+    } else if (medId && medId.startsWith(query)) {
+      score = 860;
+      matchType = "prefix";
+    } else if (brand && (brand.includes(" " + query) || brand.includes("-" + query))) {
+      score = 820;
+      matchType = "partial";
+    } else if (brand && brand.includes(query)) {
+      score = 720;
+      matchType = "partial";
+    } else if (comp && comp.startsWith(query)) {
+      score = 680;
+      matchType = "prefix";
+    } else if (comp && comp.includes(query)) {
+      score = 600;
+      matchType = "partial";
+    } else if (strength && strength.includes(query)) {
+      score = 540;
+      matchType = "partial";
+    } else if (dosage && dosage.includes(query)) {
+      score = 520;
+      matchType = "partial";
+    } else if (
+      (mfr && mfr.includes(query)) ||
+      (mkt && mkt.includes(query)) ||
+      (compName && compName.includes(query))
+    ) {
+      score = 500;
+      matchType = "partial";
+    } else if ((packSz && packSz.includes(query)) || (packUt && packUt.includes(query))) {
+      score = 490;
+      matchType = "partial";
+    } else if (medId && medId.includes(query)) {
+      score = 480;
+      matchType = "partial";
+    } else if (queryTokens.length > 1 && queryTokens.every((t) => combined.includes(t))) {
+      score = 640;
+      matchType = "partial";
+    } else if (query.length >= 3) {
+      const wordPool: Array<{ lower: string; display: string; weight: number }> = [];
+      for (const w of (item.brand_name || "").split(/[\s\-+.\/]+/)) {
+        if (w.trim().length >= 3) wordPool.push({ lower: w.trim().toLowerCase(), display: w.trim(), weight: 20 });
+      }
+      for (const w of (item.drug_composition || "").split(/[\s\-+.,()\/]+/)) {
+        const cleanW = w.trim();
+        if (cleanW.length >= 3) {
+          const isSingleComp = cleanW.toLowerCase() === comp;
+          wordPool.push({ lower: cleanW.toLowerCase(), display: cleanW, weight: isSingleComp ? 15 : 10 });
+        }
+      }
+      for (const w of (item.manufacturer || item.marketing_company || "").split(/[\s\-+.\/]+/)) {
+        if (w.trim().length >= 3) wordPool.push({ lower: w.trim().toLowerCase(), display: w.trim(), weight: 0 });
+      }
+
+      let bestDist = 999;
+      let bestWeight = 0;
+      let bestDisplay: string | undefined;
+
+      for (const entry of wordPool) {
+        if (Math.abs(entry.lower.length - query.length) > 3) continue;
+        const d = calculateLevenshteinDistance(entry.lower, query);
+        if (d < bestDist || (d === bestDist && entry.weight > bestWeight)) {
+          bestDist = d;
+          bestWeight = entry.weight;
+          bestDisplay = entry.display;
+        }
+      }
+
+      if (brand && Math.abs(brand.length - query.length) <= 3) {
+        const dFull = calculateLevenshteinDistance(brand, query);
+        if (dFull < bestDist) {
+          bestDist = dFull;
+          bestWeight = 25;
+          bestDisplay = item.brand_name;
+        }
+      }
+
+      const maxAllowed = query.length <= 4 ? 1 : query.length <= 7 ? 2 : 3;
+      if (bestDist <= maxAllowed) {
+        score = 260 + bestWeight - bestDist * 45;
+        matchType = "fuzzy";
+        if (bestDist > 0 && bestDisplay) {
+          typoSuggestion = bestDisplay;
+        }
+      }
+    }
+
+    if (score > 0) {
+      scored.push({ item, score, matchType, matchedTypoSuggestion: typoSuggestion });
+    }
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || (a.item.brand_name || "").localeCompare(b.item.brand_name || "")
+  );
+
+  const topItems = scored.slice(0, safeLimit);
+  if (topItems.length === 0) {
+    return { results: [], suggestion: null, bestMatchType: null, bestMatchReason: null };
+  }
+
+  const topMatchType = topItems[0].matchType;
+  const hasDirectMatch = scored.some((s) => s.score >= 480);
+  const suggestion = !hasDirectMatch
+    ? (topItems.find((s) => s.matchedTypoSuggestion)?.matchedTypoSuggestion ?? null)
+    : null;
+
+  const bestMatchReason: SmartCatalogueSearchResult["bestMatchReason"] =
+    topMatchType === "exact"
+      ? "Exact Match"
+      : topMatchType === "fuzzy"
+        ? "Did you mean?"
+        : "Best Match";
+
+  return {
+    results: topItems.map((s) => s.item),
+    suggestion,
+    bestMatchType: topMatchType,
+    bestMatchReason,
+  };
+}
+
+/**
+ * Staged server-side search across public.medicine_catalogue for 10 lakh+ rows:
+ * - Bounded query length & limit (1..25)
+ * - In-memory TTL cache for repeated searches
+ * - Never downloads full catalogue table to frontend
+ */
+export async function searchCatalogueSmart(
+  query: string,
+  limit = 20
+): Promise<SmartCatalogueSearchResult> {
+  const clean = query?.trim().slice(0, 100);
+  if (!clean) {
+    return { results: [], suggestion: null, bestMatchType: null, bestMatchReason: null };
+  }
+
+  const safeLimit = Math.min(25, Math.max(1, Number(limit) || 20));
+  const cacheKey = `${clean.toLowerCase()}:${safeLimit}`;
+  const cached = smartSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.payload;
+  }
+
+  const collected: CatalogueMedicine[] = [];
+
+  try {
+    // Stage 1-3 server-side staged PostgreSQL search (exact/prefix -> partial -> pg_trgm %)
+    const { data: rpcData, error: rpcErr } = await supabase.rpc("fn_search_medicine_catalogue", {
+      p_query: clean,
+      p_limit: safeLimit,
+    });
+    if (!rpcErr && Array.isArray(rpcData) && rpcData.length > 0) {
+      collected.push(...(rpcData as CatalogueMedicine[]));
+    }
+  } catch (err) {
+    console.warn("[data-entry] fn_search_medicine_catalogue failed:", err);
+  }
+
+  // Fallback only if RPC returned 0 rows (e.g. offline/local cache or legacy schema)
+  if (collected.length === 0) {
+    try {
+      const direct = await searchCatalogueMedicines(clean, safeLimit);
+      collected.push(...direct);
+    } catch {
+      // ignore
+    }
+  }
+
+  if (collected.length === 0 && clean.length >= 3) {
+    const prefixes = Array.from(new Set([clean.slice(0, 4), clean.slice(0, 3)]));
+    for (const prefix of prefixes) {
+      if (prefix.length < 3) continue;
+      try {
+        const { data: rpcPrefix, error: rpcErr } = await supabase.rpc("fn_search_medicine_catalogue", {
+          p_query: prefix,
+          p_limit: safeLimit,
+        });
+        if (!rpcErr && Array.isArray(rpcPrefix) && rpcPrefix.length > 0) {
+          collected.push(...(rpcPrefix as CatalogueMedicine[]));
+          break;
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  const localCache = getLocalCatalogueCache().filter((m) => !m.is_deleted && m.is_active);
+  if (collected.length === 0 && localCache.length > 0) {
+    collected.push(...localCache);
+  }
+
+  // Ensure mrp_inr is properly hydrated if an older DB RPC omitted the mrp_inr column
+  const missingMrpIds = Array.from(
+    new Set(
+      collected
+        .filter((item) => item.medicine_id && item.mrp_inr === undefined)
+        .map((item) => item.medicine_id)
+    )
+  ).slice(0, 50);
+
+  if (missingMrpIds.length > 0) {
+    const mrpMap = new Map<string, number | null>();
+    try {
+      const { data: rpcMrps, error: rpcMrpErr } = await supabase.rpc(
+        "fn_get_catalogue_medicine_mrps",
+        { p_medicine_ids: missingMrpIds }
+      );
+      if (!rpcMrpErr && Array.isArray(rpcMrps)) {
+        for (const r of rpcMrps as Array<{ medicine_id?: string; mrp_inr?: number | string | null }>) {
+          if (r?.medicine_id) {
+            mrpMap.set(r.medicine_id, resolveCatalogueMrp(r));
+          }
+        }
+      }
+    } catch {
+      // try direct select below if RPC isn't deployed yet
+    }
+
+    if (mrpMap.size === 0) {
+      try {
+        const { data: directMrps, error: directErr } = await supabase
+          .from("medicine_catalogue")
+          .select("medicine_id, mrp_inr")
+          .in("medicine_id", missingMrpIds);
+        if (!directErr && Array.isArray(directMrps)) {
+          for (const r of directMrps as Array<{ medicine_id?: string; mrp_inr?: number | string | null }>) {
+            if (r?.medicine_id) {
+              mrpMap.set(r.medicine_id, resolveCatalogueMrp(r));
+            }
+          }
+        }
+      } catch {
+        // non-fatal under strict RLS
+      }
+    }
+
+    if (mrpMap.size > 0) {
+      for (const item of collected) {
+        if (item.medicine_id && mrpMap.has(item.medicine_id)) {
+          item.mrp_inr = mrpMap.get(item.medicine_id) ?? null;
+        }
+      }
+    }
+  }
+
+  // Normalize numeric mrp_inr values returned as JSON strings
+  for (const item of collected) {
+    if (item.mrp_inr !== undefined && item.mrp_inr !== null) {
+      item.mrp_inr = resolveCatalogueMrp(item);
+    }
+  }
+
+  const ranked = rankCatalogueSmartDSA(collected, clean, safeLimit);
+
+  if (smartSearchCache.size >= SMART_SEARCH_CACHE_MAX_ENTRIES) {
+    const oldestKey = smartSearchCache.keys().next().value;
+    if (oldestKey) smartSearchCache.delete(oldestKey);
+  }
+  smartSearchCache.set(cacheKey, {
+    expiresAt: Date.now() + SMART_SEARCH_CACHE_TTL_MS,
+    payload: ranked,
+  });
+
+  return ranked;
+}
+
+// ── 4C. Pure Medicine Master Calculation, Validation & Location Helpers ───────
+
+export function computeMedicineEntryStock(
+  qtyPacks: number,
+  pack?: string | null,
+  extraUnits = 0,
+  dosageForm?: string | null
+): { packSize: number; qtyPacks: number; extraUnits: number; totalUnits: number; unitLabel: string } {
+  const safeQty = Number.isFinite(qtyPacks) && qtyPacks > 0 ? Math.floor(qtyPacks) : 0;
+  const safeExtra = Number.isFinite(extraUnits) && extraUnits > 0 ? Math.floor(extraUnits) : 0;
+  const info = parsePackInfo({ pack: pack || undefined, type: dosageForm || undefined });
+  const totalUnits = calculateStock(safeQty, safeExtra, info.packSize);
+  return {
+    packSize: info.packSize,
+    qtyPacks: safeQty,
+    extraUnits: safeExtra,
+    totalUnits,
+    unitLabel: info.unitLabel || "Unit",
+  };
+}
+
+export function resolveExistingRackLocation(
+  existingMedicines: Medicine[],
+  input: { medicineId?: string; code?: string; name: string; strength?: string; generic?: string; company?: string }
+): { rack: string; box_no: string; code?: string; isLocked?: boolean } | null {
+  return resolveExistingMedicineStorageLocation(existingMedicines, {
+    medicineId: input.medicineId,
+    code: input.code,
+    name: input.name,
+    generic: input.generic,
+    company: input.company,
+  });
+}
+
+export function checkDuplicateBatch(
+  existingMedicines: Medicine[],
+  medicineName: string,
+  batchNumber: string
+): boolean {
+  const cleanName = (medicineName || "").trim().toLowerCase();
+  const cleanBatch = (batchNumber || "").trim().toLowerCase();
+  if (!cleanName || !cleanBatch) return false;
+  return existingMedicines.some(
+    (m) =>
+      (m.name || "").trim().toLowerCase() === cleanName &&
+      (m.batch || "").trim().toLowerCase() === cleanBatch
+  );
+}
+
+export interface MedicineEntryFieldValues {
+  name?: string;
+  manufacturer?: string;
+  composition?: string;
+  strength?: string;
+  dosageForm?: string;
+  medicineType?: string;
+  packSize?: string;
+  packUnit?: string;
+  hsn?: string;
+  gst?: string | number;
+  supplier?: string;
+  invoiceNo?: string;
+  batch?: string;
+  expiry?: string;
+  purchaseRate?: string | number;
+  mrp?: string | number;
+  quantity?: string | number;
+  extraQty?: string | number;
+  imageLink?: string;
+}
+
+export function validateMedicineEntrySettings(
+  settings: ShopDataEntrySettings,
+  values: MedicineEntryFieldValues
+): string | null {
+  const nameStr = String(values.name || "").trim();
+  if (settings.show_name && settings.require_name && !nameStr) {
+    return "Medicine Name is required.";
+  }
+  if (nameStr.length > 200) {
+    return "Medicine Name cannot exceed 200 characters.";
+  }
+
+  if (settings.show_manufacturer && settings.require_manufacturer && !String(values.manufacturer || "").trim()) {
+    return "Manufacturer is required.";
+  }
+  if (settings.show_composition && settings.require_composition && !String(values.composition || "").trim()) {
+    return "Composition is required.";
+  }
+  if (settings.show_strength && settings.require_strength && !String(values.strength || "").trim()) {
+    return "Strength is required.";
+  }
+  if (settings.show_dosage_form && settings.require_dosage_form && !String(values.dosageForm || "").trim()) {
+    return "Dosage Form is required.";
+  }
+  if (settings.show_type && settings.require_type && !String(values.medicineType || "").trim()) {
+    return "Medicine Type is required.";
+  }
+  if (settings.show_pack && settings.require_pack && !String(values.packSize || "").trim()) {
+    return "Pack Size is required.";
+  }
+  if (settings.show_pack_unit && settings.require_pack_unit && !String(values.packUnit || "").trim()) {
+    return "Pack Unit is required.";
+  }
+
+  const hsnStr = String(values.hsn || "").trim();
+  if (settings.show_hsn && settings.require_hsn && !hsnStr) {
+    return "HSN Code is required.";
+  }
+  if (hsnStr && !/^[A-Za-z0-9]{2,12}$/.test(hsnStr)) {
+    return "HSN Code must be 2–12 alphanumeric characters.";
+  }
+
+  const gstVal = Number(values.gst);
+  if (settings.show_gst && settings.edit_gst) {
+    if (settings.require_gst && (values.gst === undefined || values.gst === "" || isNaN(gstVal))) {
+      return "GST (%) is required.";
+    }
+    if (values.gst !== undefined && values.gst !== "" && (!Number.isFinite(gstVal) || gstVal < 0 || gstVal > 28)) {
+      return "GST (%) must be between 0 and 28.";
+    }
+  }
+
+  if (settings.show_supplier && settings.require_supplier && !String(values.supplier || "").trim()) {
+    return "Supplier is required.";
+  }
+
+  const invStr = String(values.invoiceNo || "").trim();
+  if (settings.show_invoice_no && settings.edit_invoice_no && settings.require_invoice_no && !invStr) {
+    return "Invoice Number is required.";
+  }
+  if (invStr.length > 60) {
+    return "Invoice Number cannot exceed 60 characters.";
+  }
+
+  const batchStr = String(values.batch || "").trim();
+  if (settings.show_batch && settings.require_batch && !batchStr) {
+    return "Batch Number is required.";
+  }
+  if (batchStr.length > 50) {
+    return "Batch Number cannot exceed 50 characters.";
+  }
+
+  const expiryStr = String(values.expiry || "").trim();
+  if (settings.show_expiry && settings.edit_expiry) {
+    if (settings.require_expiry && !expiryStr) {
+      return "Expiry Date is required.";
+    }
+    if (expiryStr && !/^\d{4}-(0[1-9]|1[0-2])(-\d{2})?$/.test(expiryStr)) {
+      return "Expiry Date must use a valid month (01–12) and year (YYYY-MM).";
+    }
+  }
+
+  const pRate = Number(values.purchaseRate);
+  if (settings.show_cost && settings.edit_cost) {
+    if (settings.require_cost && (values.purchaseRate === "" || isNaN(pRate) || pRate <= 0)) {
+      return "Purchase Rate must be greater than 0.";
+    }
+    if (values.purchaseRate !== "" && values.purchaseRate !== undefined && (!Number.isFinite(pRate) || pRate < 0 || pRate > 1_000_000)) {
+      return "Purchase Rate must be between 0 and 1,000,000.";
+    }
+  }
+
+  const mrpVal = Number(values.mrp);
+  if (settings.show_mrp && settings.edit_mrp) {
+    if (settings.require_mrp && (values.mrp === "" || isNaN(mrpVal) || mrpVal <= 0)) {
+      return "MRP must be greater than 0.";
+    }
+    if (values.mrp !== "" && values.mrp !== undefined && (!Number.isFinite(mrpVal) || mrpVal < 0 || mrpVal > 1_000_000)) {
+      return "MRP must be between 0 and 1,000,000.";
+    }
+  }
+
+  const qty = Number(values.quantity);
+  if (settings.show_quantity && settings.edit_quantity) {
+    if (settings.require_quantity && (isNaN(qty) || qty <= 0 || !Number.isInteger(qty))) {
+      return "Quantity (Packs) must be a positive whole number.";
+    }
+    if (values.quantity !== "" && values.quantity !== undefined && (!Number.isInteger(qty) || qty < 0 || qty > 100_000)) {
+      return "Quantity (Packs) must be a whole number up to 100,000.";
+    }
+  }
+
+  const extra = Number(values.extraQty ?? 0);
+  if (settings.show_extra_qty && settings.edit_extra_qty) {
+    if (settings.require_extra_qty && (values.extraQty === undefined || values.extraQty === "" || isNaN(extra))) {
+      return "Extra Quantity is required.";
+    }
+    if (!Number.isInteger(extra) || extra < 0 || extra > 100_000) {
+      return "Extra Quantity must be a non-negative whole number.";
+    }
+  }
+
+  if (settings.show_image && settings.edit_image && settings.require_image && !String(values.imageLink || "").trim()) {
+    return "Medicine Image is required.";
+  }
+
+  return null;
+}
+
 // ── 5. Opening Stock Submission Service ───────────────────────────────────────
 
 export interface OpeningStockItemInput {
@@ -604,19 +1316,26 @@ export interface OpeningStockItemInput {
   name: string;
   manufacturer?: string;
   drug_composition?: string;
+  strength?: string;
   type?: string;
   category?: string;
   hsn?: string;
-  pack?: string;
+  pack?: number | string;
+  pack_unit?: string;
+  supplier?: string;
+  supplierId?: string;
+  invoiceNo?: string;
   batch: string;
   expiry: string;
   cost: number; // Purchase Rate
   mrp: number;
-  stock: number; // Quantity
+  stock: number; // Quantity (or totalUnits if totalUnits omitted & raw stock passed)
+  totalUnits?: number; // Explicit computed (Qty * PackSize) + ExtraUnits
   extra_qty?: number;
   gst?: number;
   rack?: string;
   box_no?: string;
+  skipAutoStorage?: boolean;
 }
 
 export async function addOpeningStockMedicine(
@@ -629,59 +1348,98 @@ export async function addOpeningStockMedicine(
   if (!input.name?.trim()) return { success: false, error: "Medicine name is required." };
   if (!input.batch?.trim()) return { success: false, error: "Batch number is required." };
   if (!input.expiry?.trim()) return { success: false, error: "Expiry date is required." };
-  if (input.stock <= 0) return { success: false, error: "Quantity must be greater than 0." };
 
-  const purchaseRate = Number(input.cost) || 0;
-  const mrpVal = Number(input.mrp) || 0;
+  const totalStock = input.totalUnits !== undefined ? Number(input.totalUnits) : Number(input.stock);
+  if (!Number.isFinite(totalStock) || totalStock <= 0 || totalStock > 10_000_000) {
+    return { success: false, error: "Total stock units must be greater than 0." };
+  }
+
+  const purchaseRate = Number(input.cost);
+  const mrpVal = Number(input.mrp);
+  if (!Number.isFinite(purchaseRate) || purchaseRate < 0 || !Number.isFinite(mrpVal) || mrpVal < 0) {
+    return { success: false, error: "Purchase Rate and MRP must be valid non-negative numbers." };
+  }
+  const gstVal = input.gst !== undefined ? Number(input.gst) : 5;
+  if (!Number.isFinite(gstVal) || gstVal < 0 || gstVal > 28) {
+    return { success: false, error: "GST (%) must be between 0 and 28." };
+  }
+
   const profit = Math.max(0, mrpVal - purchaseRate);
+  const currentMeds = useStore.getState().medicines;
 
   // Check if same medicine with exact same batch already exists for this tenant
-  const existingSameBatch = useStore.getState().medicines.find(
-    (m: Medicine) =>
-      m.name.trim().toLowerCase() === input.name.trim().toLowerCase() &&
-      m.batch.trim().toLowerCase() === input.batch.trim().toLowerCase()
-  );
-
-  if (existingSameBatch) {
+  if (checkDuplicateBatch(currentMeds, input.name, input.batch)) {
     return {
       success: false,
       error: `Batch "${input.batch}" for "${input.name}" already exists in shop inventory. Please use Stock Adjustments or enter a unique batch number.`,
     };
   }
 
-  // Smart storage location assignment
+  // Reuse existing Rack / Box only when an existing matching medicine already has a valid location.
+  // For new medicines during Medicine Master onboarding (skipAutoStorage: true), keep Rack/Box Unassigned ("").
+  const existingRack = resolveExistingRackLocation(currentMeds, {
+    code: input.code || input.catalogue_id,
+    name: input.name,
+    strength: input.strength,
+    generic: input.drug_composition,
+    company: input.manufacturer,
+  });
+
+  const resolvedRack = existingRack?.rack || (input.rack || "").trim();
+  const resolvedBox = existingRack?.box_no || (input.box_no || "").trim();
+
+  const rawCatLower = (input.category || "").trim().toLowerCase();
+  const normalizedCategory =
+    rawCatLower === "generic" ? "Generic" : rawCatLower === "local" ? "Local" : "Branded";
+
   const medForStorage: Omit<Medicine, "id"> = {
+    code: input.code || existingRack?.code,
     name: input.name.trim(),
     generic: input.drug_composition?.trim() || undefined,
     company: input.manufacturer?.trim() || "",
-    supplier: "Opening Stock",
-    type: input.type?.trim() || "Tablet",
+    supplier: input.supplier?.trim() || "Opening Stock",
+    supplierId: input.supplierId || undefined,
+    invoiceNo: input.invoiceNo?.trim() || undefined,
+    extraQty: input.extra_qty ? Number(input.extra_qty) : undefined,
+    type: input.type?.trim() || undefined,
     hsn: input.hsn?.trim() || undefined,
-    pack: input.pack?.trim() || "10's",
+    pack: parseNumericPack(input.pack, { allowLegacyCompound: true }),
     batch: input.batch.trim(),
     expiry: input.expiry.trim(),
     mrp: mrpVal,
     cost: purchaseRate,
     new_rate: purchaseRate,
     profit,
-    gst: input.gst !== undefined ? Number(input.gst) : 5,
-    stock: Number(input.stock),
-    units: input.pack?.trim() || input.type?.trim() || "Tablet",
-    category: (input.category || "").toLowerCase().includes("generic") ? "Generic" : "Branded",
-    rack: input.rack?.trim() || "",
-    box_no: input.box_no?.trim() || "",
+    gst: gstVal,
+    stock: totalStock,
+    units: input.pack_unit?.trim() || input.strength?.trim() || undefined,
+    category: normalizedCategory,
+    rack: resolvedRack,
+    box_no: resolvedBox,
     created_at: new Date().toISOString(),
   };
 
-  // Add medicine to store and database
+  // Add medicine to store and database (auto Medicine ID is generated by store.addMedicine)
   try {
-    const res = await actions.addMedicine(medForStorage, actor);
+    const res = await actions.addMedicine(medForStorage, actor, {
+      skipAutoStorage: input.skipAutoStorage ?? true,
+    });
     if (res.error) {
       return { success: false, error: res.error };
     }
 
-    // Tag as opening stock and record audit trail
     const createdMed = res.medicine;
+
+    // Background barcode record provisioning (non-fatal; Barcode ID is never shown in entry UI)
+    try {
+      await supabase.rpc("fn_get_or_create_batch_barcode", {
+        p_tenant_id: cleanTenant,
+        p_medicine_id: createdMed.code || createdMed.id,
+        p_batch_number: createdMed.batch,
+      });
+    } catch {
+      // non-fatal if RPC is not deployed
+    }
 
     // Log explicit opening stock audit entry
     const auditRow: AuditEntry = {
@@ -694,15 +1452,16 @@ export async function addOpeningStockMedicine(
       target: createdMed.name,
       detail: JSON.stringify({
         batch: createdMed.batch,
-        qty: createdMed.stock,
+        qty: input.stock,
+        total_units: createdMed.stock,
         extra_qty: input.extra_qty || 0,
         cost: purchaseRate,
         mrp: mrpVal,
+        invoice_no: input.invoiceNo?.trim() || undefined,
         code: createdMed.code,
       }),
     };
 
-    // Store in audit logs
     try {
       await supabase.from("audit_logs").insert({
         id: auditRow.id,
@@ -733,7 +1492,7 @@ export interface OpeningStockExportRow {
   drug_composition?: string;
   type?: string;
   hsn?: string;
-  pack?: string;
+  pack?: number | string;
   batch: string;
   expiry: string;
   mrp: number;
@@ -754,9 +1513,9 @@ export function exportOpeningStockToExcel(
     "Medicine Name": m.name,
     "MFR": m.manufacturer || "",
     "Drug Name / Composition": m.drug_composition || "",
-    "Type": m.type || "Tablet",
+    "Type": m.type || "",
     "HSN": m.hsn ? String(m.hsn) : "",
-    "Pack": m.pack || "",
+    "Pack": m.pack !== undefined && m.pack !== null ? m.pack : "",
     "Batch": String(m.batch),
     "Expiry": String(m.expiry),
     "MRP": Number(m.mrp || 0),
@@ -764,7 +1523,7 @@ export function exportOpeningStockToExcel(
     "GST": m.gst !== undefined ? `${Number(m.gst)}%` : "5%",
     "Qty": Number(m.stock || 0),
     "Extra Qty": Number(m.extra_qty || 0),
-    "Unit(Pack Unit)": m.pack_unit || m.pack || "",
+    "Unit(Pack Unit)": m.pack_unit || "",
   }));
 
   const worksheet = XLSX.utils.json_to_sheet(rows);

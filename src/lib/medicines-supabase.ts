@@ -6,19 +6,21 @@
 
 import { supabase } from "@/lib/supabase";
 import { ensureShopSupabaseSession } from "@/lib/shop-auth-supabase";
+import { parseNumericPack } from "@/lib/medicine-units";
 import type { Medicine } from "@/data/medicines";
 
 type DbMedicineRow = {
   id: string;
   tenant_id: string;
   code: string | null;
+  medicine_id?: string | null;
   name: string;
   generic?: string | null;
   company: string | null;
   supplier?: string | null;
   supplier_id?: string | null;
   hsn?: string | null;
-  pack?: string | null;
+  pack?: number | string | null;
   batch: string;
   expiry: string;
   mrp: number;
@@ -28,10 +30,15 @@ type DbMedicineRow = {
   gst: number;
   stock: number;
   units?: string | null;
+  type?: string | null;
+  category?: string | null;
   box_no?: string | null;
   rack: string | null;
+  storage_locked?: boolean | null;
+  storage_status?: string | null;
   min_stock: number;
   schedule_h: boolean;
+  invoice_no?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -40,16 +47,29 @@ function rowToMedicine(row: DbMedicineRow): Medicine {
   const costVal = Number(row.cost) || Number(row.new_rate) || 0;
   const mrpVal = Number(row.mrp) || 0;
 
-  // Safe category resolution: strictly "Branded" or "Generic"
-  let category: "Branded" | "Generic" = "Branded";
+  // Safe category resolution: preserve "Branded", "Generic", or "Local" from DB category column
+  const rawDbCategory = (row.category || "").trim();
+  const rawDbCatLower = rawDbCategory.toLowerCase();
+  let category: string = "Branded";
   let generic: string | undefined = row.generic ? row.generic.trim() : undefined;
 
   const rawGenericLower = (row.generic || "").trim().toLowerCase();
   const rawBoxLower = (row.box_no || "").trim().toLowerCase();
 
-  if (rawBoxLower === "generic" || rawGenericLower === "generic") {
+  if (rawDbCatLower === "generic") {
+    category = "Generic";
+  } else if (rawDbCatLower === "local") {
+    category = "Local";
+  } else if (rawDbCatLower === "branded") {
+    category = "Branded";
+  } else if (rawBoxLower === "generic" || rawGenericLower === "generic") {
     category = "Generic";
     if (rawGenericLower === "generic") {
+      generic = undefined;
+    }
+  } else if (rawBoxLower === "local" || rawGenericLower === "local") {
+    category = "Local";
+    if (rawGenericLower === "local") {
       generic = undefined;
     }
   } else if (rawBoxLower === "branded" || rawGenericLower === "branded") {
@@ -58,21 +78,22 @@ function rowToMedicine(row: DbMedicineRow): Medicine {
       generic = undefined;
     }
   } else {
-    // Legacy row with chemical composition (e.g. "AMLODIPINE 5 MG + LOSARTAN 50 MG"):
-    // Retain chemical composition as generic, and default retail brand category to "Branded"
     category = "Branded";
   }
 
+  const resolvedCode = row.code?.trim() || row.medicine_id?.trim() || undefined;
+
   return {
     id: row.id,
-    code: row.code ?? undefined,
+    code: resolvedCode,
+    medicineId: row.medicine_id?.trim() || undefined,
     name: row.name,
     generic: generic || undefined,
     company: row.company ?? "",
     supplier: row.supplier ?? undefined,
     supplierId: row.supplier_id ?? undefined,
     hsn: row.hsn ?? undefined,
-    pack: row.pack ?? undefined,
+    pack: parseNumericPack(row.pack, { allowLegacyCompound: true }),
     batch: row.batch,
     expiry: row.expiry,
     mrp: mrpVal,
@@ -82,21 +103,37 @@ function rowToMedicine(row: DbMedicineRow): Medicine {
     profit: Math.max(0, mrpVal - costVal),
     gst: Number(row.gst) || 0,
     stock: Number(row.stock) || 0,
-    units: row.units ?? undefined,
-    box_no: row.box_no && row.box_no !== "Branded" && row.box_no !== "Generic" ? row.box_no : undefined,
+    units: row.units?.trim() || undefined,
+    box_no:
+      row.box_no &&
+      row.box_no !== "Branded" &&
+      row.box_no !== "Generic" &&
+      row.box_no !== "Local"
+        ? row.box_no
+        : undefined,
     rack: row.rack ?? undefined,
+    storageLocked: Boolean(row.storage_locked),
+    storageStatus:
+      row.storage_status === "locked" || row.storage_locked
+        ? "locked"
+        : row.rack || cleanStorageBox(row.box_no)
+          ? "assigned"
+          : "unassigned",
     min_stock: row.min_stock !== null && row.min_stock !== undefined ? Number(row.min_stock) : 10,
     schedule_h: Boolean(row.schedule_h),
     category,
-    type: row.units ?? undefined,
+    type: row.type?.trim() || undefined,
+    invoiceNo: row.invoice_no ?? undefined,
     created_at: row.created_at || undefined,
   };
 }
 
 function medicineToRow(tenantId: string, m: Medicine): Record<string, any> {
   const currentRate = m.new_rate !== undefined ? Number(m.new_rate) : (m.cost !== undefined ? Number(m.cost) : 0);
-  const normalizedCategory = (m.category || "").toLowerCase() === "generic" ? "Generic" : "Branded";
-  return {
+  const rawCatLower = (m.category || "").trim().toLowerCase();
+  const normalizedCategory =
+    rawCatLower === "generic" ? "Generic" : rawCatLower === "local" ? "Local" : "Branded";
+  const row: Record<string, any> = {
     id: m.id,
     tenant_id: tenantId,
     code: m.code || null,
@@ -106,7 +143,7 @@ function medicineToRow(tenantId: string, m: Medicine): Record<string, any> {
     supplier: m.supplier?.trim() || null,
     supplier_id: m.supplierId || null,
     hsn: m.hsn?.trim() || null,
-    pack: m.pack?.trim() || m.type?.trim() || null,
+    pack: parseNumericPack(m.pack) ?? null,
     batch: m.batch.trim(),
     expiry: m.expiry.trim(),
     mrp: Number(m.mrp) || 0,
@@ -115,17 +152,176 @@ function medicineToRow(tenantId: string, m: Medicine): Record<string, any> {
     new_rate: currentRate,
     gst: Number(m.gst) || 0,
     stock: Number(m.stock) || 0,
-    units: m.units?.trim() || m.type?.trim() || null,
-    box_no: m.box_no && m.box_no !== "Branded" && m.box_no !== "Generic" ? m.box_no.trim() : null,
+    units: m.units?.trim() || null,
+    type: m.type?.trim() || null,
+    box_no:
+      m.box_no &&
+      m.box_no !== "Branded" &&
+      m.box_no !== "Generic" &&
+      m.box_no !== "Local"
+        ? m.box_no.trim()
+        : null,
     category: normalizedCategory,
     rack: m.rack?.trim() || null,
     min_stock: m.min_stock !== undefined ? Number(m.min_stock) : 10,
     schedule_h: Boolean(m.schedule_h),
     updated_at: new Date().toISOString(),
   };
+  if (m.invoiceNo && m.invoiceNo.trim()) {
+    row.invoice_no = m.invoiceNo.trim();
+  }
+  return row;
 }
 
 // ── READ ──────────────────────────────────────────────────────────────────────
+
+export type BarcodeLookupStatus =
+  | "ok"
+  | "invalid_barcode"
+  | "not_found"
+  | "unauthorized"
+  | "db_error";
+
+export type BarcodeLookupResult = {
+  code: string;
+  medicines: Medicine[];
+  status: BarcodeLookupStatus;
+  error: string | null;
+};
+
+function compareExpiryFefo(a: Medicine, b: Medicine): number {
+  const parseExp = (exp?: string) => {
+    if (!exp) return Number.MAX_SAFE_INTEGER;
+    const m = exp.trim().match(/^(\d{4})-(\d{1,2})/);
+    if (!m) return Number.MAX_SAFE_INTEGER;
+    return parseInt(m[1], 10) * 100 + parseInt(m[2], 10);
+  };
+  const now = new Date();
+  const curYM = now.getFullYear() * 100 + (now.getMonth() + 1);
+  const expA = parseExp(a.expiry);
+  const expB = parseExp(b.expiry);
+  const aExpired = expA < curYM;
+  const bExpired = expB < curYM;
+  if (aExpired !== bExpired) return aExpired ? 1 : -1;
+
+  const aInStock = (Number(a.stock) || 0) > 0;
+  const bInStock = (Number(b.stock) || 0) > 0;
+  if (aInStock !== bInStock) return aInStock ? -1 : 1;
+
+  if (expA !== expB) return expA - expB;
+  return (a.batch || "").localeCompare(b.batch || "");
+}
+
+/**
+ * Exact Medicine Code lookup in Supabase `public.medicines` scoped strictly by `tenant_id`.
+ * Never uses partial matching (`ILIKE`) or searches by medicine name.
+ * Returns all matching batch rows intact, sorted by FEFO (non-expired, in-stock, earliest expiry first).
+ */
+export async function sb_lookupMedicinesByCode(
+  tenantId: string,
+  scannedCode: string,
+): Promise<BarcodeLookupResult> {
+  const cleanTenantId = (tenantId ?? "").trim();
+  if (!cleanTenantId) {
+    return {
+      code: "",
+      medicines: [],
+      status: "unauthorized",
+      error: "Unauthorized tenant access: missing shop tenant ID.",
+    };
+  }
+
+  const cleanCode = (scannedCode ?? "").trim();
+  if (!cleanCode || cleanCode.length < 2 || cleanCode.length > 64 || /[\s?&#{}<>\r\n]/.test(cleanCode)) {
+    return {
+      code: cleanCode,
+      medicines: [],
+      status: "invalid_barcode",
+      error: "Invalid barcode format.",
+    };
+  }
+
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return {
+      code: cleanCode,
+      medicines: [],
+      status: "unauthorized",
+      error: sessionCheck.error || "Unauthorized shop session.",
+    };
+  }
+
+  const upperCode = cleanCode.toUpperCase();
+
+  try {
+    let query = supabase
+      .from("medicines")
+      .select("*")
+      .eq("tenant_id", cleanTenantId);
+
+    query = cleanCode === upperCode
+      ? query.eq("code", upperCode)
+      : query.in("code", [cleanCode, upperCode]);
+
+    const { data, error } = await query;
+
+    if (error) {
+      const msg = error.message || "Database query failed";
+      const isAuthErr = error.code === "42501" || /permission|unauthorized|rls|jwt/i.test(msg);
+      return {
+        code: cleanCode,
+        medicines: [],
+        status: isAuthErr ? "unauthorized" : "db_error",
+        error: msg,
+      };
+    }
+
+    let rows = (data ?? []) as DbMedicineRow[];
+
+    // Exact ID fallback only for legacy rows without a `code` whose label fell back to `m.id`
+    if (rows.length === 0) {
+      const { data: idRows, error: idErr } = await supabase
+        .from("medicines")
+        .select("*")
+        .eq("tenant_id", cleanTenantId)
+        .eq("id", cleanCode);
+
+      if (idErr) {
+        return {
+          code: cleanCode,
+          medicines: [],
+          status: "db_error",
+          error: idErr.message,
+        };
+      }
+      rows = (idRows ?? []) as DbMedicineRow[];
+    }
+
+    if (rows.length === 0) {
+      return {
+        code: cleanCode,
+        medicines: [],
+        status: "not_found",
+        error: null,
+      };
+    }
+
+    const medicines = rows.map(rowToMedicine).sort(compareExpiryFefo);
+    return {
+      code: medicines[0].code || cleanCode,
+      medicines,
+      status: "ok",
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      code: cleanCode,
+      medicines: [],
+      status: "db_error",
+      error: err?.message || "Unable to connect to Supabase.",
+    };
+  }
+}
 
 export async function sb_searchMedicines(
   tenantId: string,
@@ -141,11 +337,14 @@ export async function sb_searchMedicines(
     return { medicines: [], error: sessionCheck.error || "Invalid Shop Admin authentication session." };
   }
 
+  // Exact matching for Medicine ID (`code`), partial matching for Name / Composition / Brand / Batch
+  const safeClean = clean.replace(/[,()]/g, "");
+  const exactCodeUpper = safeClean.toUpperCase();
   const { data, error } = await supabase
     .from("medicines")
     .select("*")
     .eq("tenant_id", cleanTenantId)
-    .or(`name.ilike.%${clean}%,generic.ilike.%${clean}%,company.ilike.%${clean}%,batch.ilike.%${clean}%,code.ilike.%${clean}%`)
+    .or(`code.eq.${exactCodeUpper},name.ilike.%${safeClean}%,generic.ilike.%${safeClean}%,company.ilike.%${safeClean}%,batch.ilike.%${safeClean}%`)
     .limit(30);
 
   if (error) return { medicines: [], error: error.message };
@@ -164,15 +363,29 @@ export async function sb_fetchMedicines(tenantId: string): Promise<{ medicines: 
     return { medicines: [], error: sessionCheck.error || "Invalid Shop Admin authentication session." };
   }
 
-  const { data, error } = await supabase
-    .from("medicines")
-    .select("*")
-    .eq("tenant_id", cleanTenantId)
-    .order("name", { ascending: true });
+  const PAGE_SIZE = 1000;
+  const allRows: DbMedicineRow[] = [];
+  let from = 0;
 
-  if (error) return { medicines: [], error: error.message };
+  while (true) {
+    const { data, error } = await supabase
+      .from("medicines")
+      .select("*")
+      .eq("tenant_id", cleanTenantId)
+      .order("name", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+
+    if (error) return { medicines: [], error: error.message };
+
+    const page = (data ?? []) as DbMedicineRow[];
+    allRows.push(...page);
+    if (page.length < PAGE_SIZE) break;
+    from += PAGE_SIZE;
+  }
+
   return {
-    medicines: (data ?? []).map((r) => rowToMedicine(r as DbMedicineRow)),
+    medicines: allRows.map((r) => rowToMedicine(r)),
     error: null,
   };
 }
@@ -189,14 +402,71 @@ export async function sb_insertMedicine(tenantId: string, medicine: Medicine): P
   }
 
   const row = medicineToRow(cleanTenantId, medicine);
-  const { error } = await supabase
+  let { error } = await supabase
     .from("medicines")
     .insert(row);
+
+  // Backward-compatibility if optional invoice_no column migration 030 is pending in live DB
+  if (
+    error &&
+    row.invoice_no !== undefined &&
+    (error.code === "PGRST204" || error.message?.includes("invoice_no"))
+  ) {
+    const { invoice_no: _omit, ...fallbackRow } = row;
+    const retry = await supabase.from("medicines").insert(fallbackRow);
+    error = retry.error;
+  }
 
   return { error: error?.message ?? null };
 }
 
 // ── UPDATE ────────────────────────────────────────────────────────────────────
+
+function buildMedicineUpdatePayload(patch: Partial<Medicine>): Record<string, any> {
+  const updateData: Record<string, any> = {
+    updated_at: new Date().toISOString(),
+  };
+  if (patch.name !== undefined) updateData.name = patch.name.trim();
+  if (patch.generic !== undefined) updateData.generic = patch.generic?.trim() || null;
+  if (patch.company !== undefined) updateData.company = patch.company?.trim() || null;
+  if (patch.supplier !== undefined) updateData.supplier = patch.supplier?.trim() || null;
+  if (patch.supplierId !== undefined) updateData.supplier_id = patch.supplierId || null;
+  if (patch.hsn !== undefined) updateData.hsn = patch.hsn?.trim() || null;
+  if (patch.pack !== undefined) {
+    const parsedPack = parseNumericPack(patch.pack);
+    if (parsedPack !== undefined) {
+      updateData.pack = parsedPack;
+    }
+  }
+  if (patch.batch !== undefined && patch.batch.trim()) updateData.batch = patch.batch.trim();
+  if (patch.expiry !== undefined && patch.expiry.trim()) updateData.expiry = patch.expiry.trim();
+  if (patch.mrp !== undefined) updateData.mrp = Number(patch.mrp) || 0;
+  if (patch.cost !== undefined) updateData.cost = Number(patch.cost) || 0;
+  if (patch.old_rate !== undefined) updateData.old_rate = Number(patch.old_rate);
+  if (patch.new_rate !== undefined) {
+    updateData.new_rate = Number(patch.new_rate);
+    updateData.cost = Number(patch.new_rate);
+  }
+  if (patch.gst !== undefined) updateData.gst = Number(patch.gst) || 0;
+  if (patch.stock !== undefined) updateData.stock = Number(patch.stock) || 0;
+  if (patch.units !== undefined && patch.units.trim()) {
+    updateData.units = patch.units.trim();
+  }
+  if (patch.type !== undefined && patch.type.trim()) {
+    updateData.type = patch.type.trim();
+  }
+  if (patch.category !== undefined && patch.category.trim()) {
+    const c = patch.category.trim().toLowerCase();
+    updateData.category = c === "generic" ? "Generic" : c === "local" ? "Local" : "Branded";
+  }
+  if (patch.box_no !== undefined) updateData.box_no = patch.box_no?.trim() || null;
+  if (patch.code !== undefined) updateData.code = patch.code?.trim() || null;
+  if (patch.rack !== undefined) updateData.rack = patch.rack?.trim() || null;
+  if (patch.min_stock !== undefined) updateData.min_stock = Number(patch.min_stock);
+  if (patch.schedule_h !== undefined) updateData.schedule_h = Boolean(patch.schedule_h);
+  if (patch.invoiceNo !== undefined) updateData.invoice_no = patch.invoiceNo?.trim() || null;
+  return updateData;
+}
 
 export async function sb_updateMedicine(
   tenantId: string,
@@ -211,33 +481,7 @@ export async function sb_updateMedicine(
     return { error: sessionCheck.error || "Invalid Shop Admin authentication session." };
   }
 
-  const updateData: Record<string, any> = {
-    updated_at: new Date().toISOString(),
-  };
-  if (patch.name !== undefined) updateData.name = patch.name.trim();
-  if (patch.generic !== undefined) updateData.generic = patch.generic?.trim() || null;
-  if (patch.company !== undefined) updateData.company = patch.company?.trim() || null;
-  if (patch.supplier !== undefined) updateData.supplier = patch.supplier?.trim() || null;
-  if (patch.supplierId !== undefined) updateData.supplier_id = patch.supplierId || null;
-  if (patch.hsn !== undefined) updateData.hsn = patch.hsn?.trim() || null;
-  if (patch.pack !== undefined) updateData.pack = patch.pack?.trim() || null;
-  if (patch.batch !== undefined) updateData.batch = patch.batch.trim();
-  if (patch.expiry !== undefined) updateData.expiry = patch.expiry.trim();
-  if (patch.mrp !== undefined) updateData.mrp = Number(patch.mrp) || 0;
-  if (patch.cost !== undefined) updateData.cost = Number(patch.cost) || 0;
-  if (patch.old_rate !== undefined) updateData.old_rate = Number(patch.old_rate);
-  if (patch.new_rate !== undefined) {
-    updateData.new_rate = Number(patch.new_rate);
-    updateData.cost = Number(patch.new_rate);
-  }
-  if (patch.gst !== undefined) updateData.gst = Number(patch.gst) || 0;
-  if (patch.stock !== undefined) updateData.stock = Number(patch.stock) || 0;
-  if (patch.units !== undefined) updateData.units = patch.units?.trim() || null;
-  if (patch.box_no !== undefined) updateData.box_no = patch.box_no?.trim() || null;
-  if (patch.code !== undefined) updateData.code = patch.code?.trim() || null;
-  if (patch.rack !== undefined) updateData.rack = patch.rack?.trim() || null;
-  if (patch.min_stock !== undefined) updateData.min_stock = Number(patch.min_stock);
-  if (patch.schedule_h !== undefined) updateData.schedule_h = Boolean(patch.schedule_h);
+  const updateData = buildMedicineUpdatePayload(patch);
 
   const { error } = await supabase
     .from("medicines")
@@ -246,6 +490,46 @@ export async function sb_updateMedicine(
     .eq("tenant_id", cleanTenantId);
 
   return { error: error?.message ?? null };
+}
+
+export async function sb_bulkUpdateMedicines(
+  tenantId: string,
+  updates: Array<{ id: string; patch: Partial<Medicine> }>,
+): Promise<{ updatedCount: number; error: string | null }> {
+  if (updates.length === 0) return { updatedCount: 0, error: null };
+  const cleanTenantId = tenantId?.trim();
+  if (!cleanTenantId) return { updatedCount: 0, error: "Tenant ID required" };
+
+  const sessionCheck = await ensureShopSupabaseSession(cleanTenantId);
+  if (!sessionCheck.ok) {
+    return { updatedCount: 0, error: sessionCheck.error || "Invalid Shop Admin authentication session." };
+  }
+
+  const CHUNK_SIZE = 25;
+  let updatedCount = 0;
+
+  for (let i = 0; i < updates.length; i += CHUNK_SIZE) {
+    const chunk = updates.slice(i, i + CHUNK_SIZE);
+    const results = await Promise.all(
+      chunk.map(async (item) => {
+        const updateData = buildMedicineUpdatePayload(item.patch);
+        const { error } = await supabase
+          .from("medicines")
+          .update(updateData)
+          .eq("id", item.id)
+          .eq("tenant_id", cleanTenantId);
+        return error;
+      }),
+    );
+
+    const firstError = results.find(Boolean);
+    if (firstError) {
+      return { updatedCount, error: firstError.message };
+    }
+    updatedCount += chunk.length;
+  }
+
+  return { updatedCount, error: null };
 }
 
 // ── DELETE ────────────────────────────────────────────────────────────────────
@@ -408,6 +692,81 @@ export async function sb_generateMedicineCode(
 //   "PARACETAMOL 500 MG"→ "PARACETAMOL500MG"
 //   "PARACETAMOL 650 MG"→ "PARACETAMOL650MG" (different strength → separate IDs!)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** Strip legacy classification markers ("Branded"/"Generic") stored in box_no */
+export function cleanStorageBox(boxNo?: string | null): string {
+  const b = (boxNo ?? "").trim();
+  if (!b || b.toLowerCase() === "branded" || b.toLowerCase() === "generic") return "";
+  return b;
+}
+
+/**
+ * Resolve an existing medicine's storage location across batches using stable
+ * medicine master identity (`medicineId` / `code`) first, falling back to
+ * composite matching (`findMatchingMedicine`) only when code is absent.
+ * Returns `null` if the medicine has no active storage assignment yet.
+ */
+export function resolveExistingMedicineStorageLocation(
+  existingMedicines: Medicine[],
+  candidate: {
+    medicineId?: string | null;
+    code?: string | null;
+    name?: string | null;
+    generic?: string | null;
+    company?: string | null;
+  },
+): { rack: string; box_no: string; code?: string; medicineId?: string; isLocked: boolean } | null {
+  const getValidLoc = (m: Medicine) => {
+    const rack = (m.rack ?? "").trim();
+    const box = cleanStorageBox(m.box_no);
+    if (!rack && !box) return null;
+    const isLocked = Boolean(m.storageLocked || m.storageStatus === "locked");
+    return {
+      rack,
+      box_no: box,
+      code: m.code,
+      medicineId: m.medicineId,
+      isLocked,
+    };
+  };
+
+  // 1. Priority: Stable Medicine Master ID / Product Code across all batches
+  const normId = (candidate.medicineId || candidate.code || "").trim().toUpperCase();
+  if (normId) {
+    const siblings = existingMedicines.filter((m) => {
+      const mCode = (m.medicineId || m.code || "").trim().toUpperCase();
+      return Boolean(mCode) && mCode === normId;
+    });
+    const lockedMatch = siblings.map(getValidLoc).find((loc) => loc && loc.isLocked);
+    if (lockedMatch) return lockedMatch;
+    const assignedMatch = siblings.map(getValidLoc).find(Boolean);
+    if (assignedMatch) return assignedMatch;
+  }
+
+  // 2. Fallback: Composite name + generic + manufacturer match
+  const candName = (candidate.name ?? "").trim();
+  if (!candName) return null;
+  const matched = findMatchingMedicine(
+    { name: candName, generic: candidate.generic ?? undefined, company: candidate.company ?? undefined },
+    existingMedicines,
+  );
+  if (!matched) return null;
+
+  const directLoc = getValidLoc(matched);
+  if (directLoc) return directLoc;
+
+  // Check sibling batches sharing matched's code or normalized name
+  const matchedCode = (matched.medicineId || matched.code || "").trim().toUpperCase();
+  const matchedNormName = normalizeMedName(matched.name);
+  const siblings = existingMedicines.filter((m) => {
+    const mCode = (m.medicineId || m.code || "").trim().toUpperCase();
+    if (matchedCode && mCode) return mCode === matchedCode;
+    return normalizeMedName(m.name) === matchedNormName;
+  });
+  const lockedSib = siblings.map(getValidLoc).find((loc) => loc && loc.isLocked);
+  if (lockedSib) return lockedSib;
+  return siblings.map(getValidLoc).find(Boolean) ?? null;
+}
 
 /** Normalize medicine name strictly: uppercase letters and digits only ([A-Z0-9]). */
 export function normalizeMedName(name: string): string {

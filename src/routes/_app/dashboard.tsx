@@ -420,12 +420,12 @@ function Dashboard() {
     period === "today"
       ? "Today's"
       : period === "yesterday"
-      ? "Yesterday's"
-      : period === "week"
-      ? "This Week's"
-      : period === "month"
-      ? "This Month's"
-      : "Period";
+        ? "Yesterday's"
+        : period === "week"
+          ? "This Week's"
+          : period === "month"
+            ? "This Month's"
+            : "Period";
 
   const stats: {
     label: string;
@@ -434,23 +434,23 @@ function Dashboard() {
     icon: any;
     tone: string;
   }[] = [
-    { label: `${periodLabel} Sales`, value: money(data.revenue), icon: IndianRupee, tone: "primary" },
-    { label: `${periodLabel} Expenses`, value: money(data.actualExpenses), icon: TrendingDown, tone: "warning" },
-    {
-      label: `${periodLabel} Net Profit`,
-      value: data.netProfit !== null ? money(data.netProfit) : "Unavailable",
-      sub: data.netProfit === null ? "Cost data not configured" : undefined,
-      icon: TrendingUp,
-      tone: "primary",
-    },
-    { label: "Customer Credit Due", value: money(data.outstandingLoans), icon: CreditCard, tone: "warning" },
-    { label: `${periodLabel} Bills`, value: String(data.bills), icon: Receipt, tone: "info" },
-    { label: `${periodLabel} Purchase`, value: money(data.todayPurchase), icon: ShoppingCart, tone: "info" },
-    { label: `${copy.item} in stock`, value: data.stockUnits.toLocaleString("en-IN"), icon: Boxes, tone: "info" },
-    ...(f.lowStockAlerts ? [{ label: "Low Stock (≤15)", value: String(data.low.length), icon: AlertTriangle, tone: "warning" }] : []),
-    ...(f.expiryTracking ? [{ label: "Expiring / Expired", value: String(data.expiring.length), icon: CalendarClock, tone: "warning" }] : []),
-    { label: `${periodLabel} Customers`, value: String(data.customersCount), icon: Users, tone: "primary" },
-  ];
+      { label: `${periodLabel} Sales`, value: money(data.revenue), icon: IndianRupee, tone: "primary" },
+      { label: `${periodLabel} Expenses`, value: money(data.actualExpenses), icon: TrendingDown, tone: "warning" },
+      {
+        label: `${periodLabel} Net Profit`,
+        value: data.netProfit !== null ? money(data.netProfit) : "Unavailable",
+        sub: data.netProfit === null ? "Cost data not configured" : undefined,
+        icon: TrendingUp,
+        tone: "primary",
+      },
+      { label: "Customer Credit Due", value: money(data.outstandingLoans), icon: CreditCard, tone: "warning" },
+      { label: `${periodLabel} Bills`, value: String(data.bills), icon: Receipt, tone: "info" },
+      { label: `${periodLabel} Purchase`, value: money(data.todayPurchase), icon: ShoppingCart, tone: "info" },
+      { label: `${copy.item} in stock`, value: data.stockUnits.toLocaleString("en-IN"), icon: Boxes, tone: "info" },
+      ...(f.lowStockAlerts ? [{ label: "Low Stock (≤15)", value: String(data.low.length), icon: AlertTriangle, tone: "warning" }] : []),
+      ...(f.expiryTracking ? [{ label: "Expiring / Expired", value: String(data.expiring.length), icon: CalendarClock, tone: "warning" }] : []),
+      { label: `${periodLabel} Customers`, value: String(data.customersCount), icon: Users, tone: "primary" },
+    ];
 
   return (
     <div className="p-4 lg:p-6 space-y-6">
@@ -494,12 +494,12 @@ function Dashboard() {
             {period === "today"
               ? (hydrated ? new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "Today")
               : period === "yesterday"
-              ? "Yesterday"
-              : period === "week"
-              ? "This Week"
-              : period === "month"
-              ? new Date().toLocaleDateString("en-IN", { month: "long", year: "numeric" })
-              : `${customFrom} to ${customTo}`}
+                ? "Yesterday"
+                : period === "week"
+                  ? "This Week"
+                  : period === "month"
+                    ? new Date().toLocaleDateString("en-IN", { month: "long", year: "numeric" })
+                    : `${customFrom} to ${customTo}`}
           </p>
         </div>
         <div className="flex flex-wrap gap-2 items-center">

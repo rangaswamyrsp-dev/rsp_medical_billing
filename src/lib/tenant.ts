@@ -186,7 +186,7 @@ function getSessionAuthUserTenant(): { tenantId?: string; store?: string; name?:
   try {
     const raw = sessionStorage.getItem("rsp_auth_user") ?? localStorage.getItem("rsp_auth_user");
     if (raw) return JSON.parse(raw);
-  } catch {}
+  } catch { }
   return null;
 }
 

@@ -36,7 +36,11 @@ export const Route = createFileRoute("/_app/settings")({
 function SettingsPage() {
   const p = useStore((s) => s.printer);
   const tenant = useTenant();
-  const currentTenantId = tenant.id || "T001";
+  const me = useStore((s) => s.auth?.user);
+  const currentTenantId =
+    (tenant?.id && tenant.id !== "T001" ? tenant.id.trim() : null) ||
+    (me?.tenantId && me.tenantId !== "T001" ? me.tenantId.trim() : null) ||
+    "";
   const gUser = getStoredGDriveUser();
   const lastBackup = getLastBackupInfo(currentTenantId);
 
@@ -102,20 +106,33 @@ function SettingsPage() {
   };
 
   const handleExecuteReset = async () => {
+    if (!currentTenantId) {
+      toast.error("Active shop identity could not be verified. Destructive operation blocked.");
+      return;
+    }
     if (resetConfirmText.trim() !== "DELETE") {
       toast.error("Please type DELETE in all caps to confirm");
       return;
     }
     setResetting(true);
     try {
-      const { error } = await executeTenantDatabaseReset(currentTenantId);
-      if (error) {
-        toast.error(`Database reset failed: ${error}`);
+      const res = await executeTenantDatabaseReset(currentTenantId, resetConfirmText.trim());
+      if (res.error) {
+        toast.error(`Database reset failed: ${res.error}`);
         setResetting(false);
         return;
       }
+      if (!res.result?.success) {
+        toast.error("Server did not confirm successful reset. Local state preserved.");
+        setResetting(false);
+        return;
+      }
+
+      // Only reset local state AFTER database RPC returns confirmed success
       actions.resetTenantLocalState();
-      toast.success(`All data for ${tenant.name} has been deleted.`);
+      toast.success(
+        `All operational data for ${tenant.name || currentTenantId} has been reset (${res.result.total_deleted} records removed).`
+      );
       setResetDialogOpen(false);
       setResetConfirmText("");
     } catch (err: any) {
@@ -355,13 +372,17 @@ function SettingsPage() {
 
         <div className="pt-2 border-t space-y-2">
           <Label className="text-xs font-semibold">Included Label Fields</Label>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             <label className="flex items-center justify-between p-2 rounded border cursor-pointer hover:bg-muted/40">
               <span>Store Name</span>
               <Switch
                 checked={labelSettings.showStoreName}
                 onCheckedChange={(v) => updateLabelSetting("showStoreName", v)}
               />
+            </label>
+            <label className="flex items-center justify-between p-2 rounded border bg-muted/30 cursor-not-allowed">
+              <span>Medicine ID</span>
+              <Switch checked={true} disabled />
             </label>
             <label className="flex items-center justify-between p-2 rounded border cursor-pointer hover:bg-muted/40">
               <span>Medicine Name</span>
@@ -392,13 +413,23 @@ function SettingsPage() {
               />
             </label>
             <label className="flex items-center justify-between p-2 rounded border cursor-pointer hover:bg-muted/40">
-              <span>Packing Info</span>
+              <span>Pack Size</span>
               <Switch
                 checked={labelSettings.showPacking}
                 onCheckedChange={(v) => updateLabelSetting("showPacking", v)}
               />
             </label>
+            <label className="flex items-center justify-between p-2 rounded border cursor-pointer hover:bg-muted/40">
+              <span>GST (%)</span>
+              <Switch
+                checked={labelSettings.showGst}
+                onCheckedChange={(v) => updateLabelSetting("showGst", v)}
+              />
+            </label>
           </div>
+          <p className="text-[11px] text-muted-foreground">
+            CODE128 encodes ONLY the mandatory Medicine ID. Disabled fields collapse cleanly with zero blank space.
+          </p>
         </div>
       </Card>
 

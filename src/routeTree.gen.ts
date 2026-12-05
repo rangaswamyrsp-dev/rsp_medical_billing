@@ -26,6 +26,7 @@ import { Route as AppEmployeesRouteImport } from './routes/_app/employees'
 import { Route as AppGstRouteImport } from './routes/_app/gst'
 import { Route as AppHelpRouteImport } from './routes/_app/help'
 import { Route as AppInventoryRouteImport } from './routes/_app/inventory'
+import { Route as AppLiveOrderRouteImport } from './routes/_app/live-order'
 import { Route as AppLoansRouteImport } from './routes/_app/loans'
 import { Route as AppMedicineSearchRouteImport } from './routes/_app/medicine-search'
 import { Route as AppMedicinesRouteImport } from './routes/_app/medicines'
@@ -159,6 +160,11 @@ const AppHelpRoute = AppHelpRouteImport.update({
 const AppInventoryRoute = AppInventoryRouteImport.update({
   id: '/inventory',
   path: '/inventory',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppLiveOrderRoute = AppLiveOrderRouteImport.update({
+  id: '/live-order',
+  path: '/live-order',
   getParentRoute: () => AppRoute,
 } as any)
 const AppLoansRoute = AppLoansRouteImport.update({
@@ -433,6 +439,7 @@ export interface FileRoutesByFullPath {
   '/gst': typeof AppGstRoute
   '/help': typeof AppHelpRoute
   '/inventory': typeof AppInventoryRoute
+  '/live-order': typeof AppLiveOrderRoute
   '/loans': typeof AppLoansRoute
   '/medicine-search': typeof AppMedicineSearchRoute
   '/medicines': typeof AppMedicinesRoute
@@ -498,6 +505,7 @@ export interface FileRoutesByTo {
   '/gst': typeof AppGstRoute
   '/help': typeof AppHelpRoute
   '/inventory': typeof AppInventoryRoute
+  '/live-order': typeof AppLiveOrderRoute
   '/loans': typeof AppLoansRoute
   '/medicine-search': typeof AppMedicineSearchRoute
   '/medicines': typeof AppMedicinesRoute
@@ -568,6 +576,7 @@ export interface FileRoutesById {
   '/_app/gst': typeof AppGstRoute
   '/_app/help': typeof AppHelpRoute
   '/_app/inventory': typeof AppInventoryRoute
+  '/_app/live-order': typeof AppLiveOrderRoute
   '/_app/loans': typeof AppLoansRoute
   '/_app/medicine-search': typeof AppMedicineSearchRoute
   '/_app/medicines': typeof AppMedicinesRoute
@@ -639,6 +648,7 @@ export interface FileRouteTypes {
     | '/gst'
     | '/help'
     | '/inventory'
+    | '/live-order'
     | '/loans'
     | '/medicine-search'
     | '/medicines'
@@ -704,6 +714,7 @@ export interface FileRouteTypes {
     | '/gst'
     | '/help'
     | '/inventory'
+    | '/live-order'
     | '/loans'
     | '/medicine-search'
     | '/medicines'
@@ -773,6 +784,7 @@ export interface FileRouteTypes {
     | '/_app/gst'
     | '/_app/help'
     | '/_app/inventory'
+    | '/_app/live-order'
     | '/_app/loans'
     | '/_app/medicine-search'
     | '/_app/medicines'
@@ -953,6 +965,13 @@ declare module '@tanstack/react-router' {
       path: '/inventory'
       fullPath: '/inventory'
       preLoaderRoute: typeof AppInventoryRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/live-order': {
+      id: '/_app/live-order'
+      path: '/live-order'
+      fullPath: '/live-order'
+      preLoaderRoute: typeof AppLiveOrderRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/loans': {
@@ -1408,6 +1427,7 @@ interface AppRouteChildren {
   AppGstRoute: typeof AppGstRoute
   AppHelpRoute: typeof AppHelpRoute
   AppInventoryRoute: typeof AppInventoryRoute
+  AppLiveOrderRoute: typeof AppLiveOrderRoute
   AppLoansRoute: typeof AppLoansRoute
   AppMedicineSearchRoute: typeof AppMedicineSearchRoute
   AppMedicinesRoute: typeof AppMedicinesRoute
@@ -1439,6 +1459,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppGstRoute: AppGstRoute,
   AppHelpRoute: AppHelpRoute,
   AppInventoryRoute: AppInventoryRoute,
+  AppLiveOrderRoute: AppLiveOrderRoute,
   AppLoansRoute: AppLoansRoute,
   AppMedicineSearchRoute: AppMedicineSearchRoute,
   AppMedicinesRoute: AppMedicinesRoute,

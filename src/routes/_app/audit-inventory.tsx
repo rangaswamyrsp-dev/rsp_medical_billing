@@ -24,6 +24,8 @@ import {
 } from "@/lib/medicine-units";
 import * as XLSX from "xlsx";
 import { toast } from "sonner";
+import { filterSearchMedicines } from "@/lib/barcode-scanner";
+import { sb_searchMedicines } from "@/lib/medicines-supabase";
 
 export const Route = createFileRoute("/_app/audit-inventory")({
   head: () => ({
@@ -50,6 +52,24 @@ function AuditInventoryPage() {
   useEffect(() => {
     actions.syncMedicines();
   }, []);
+
+  useEffect(() => {
+    const raw = searchQuery.trim();
+    if (raw.length < 2 || !tenant?.id) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const { medicines: remoteMeds } = await sb_searchMedicines(tenant.id, raw);
+        if (active && remoteMeds && remoteMeds.length > 0) {
+          actions.mergeMedicines(remoteMeds);
+        }
+      } catch { }
+    }, 280);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, tenant?.id]);
 
   // Distinct Filter Options
   const distinctManufacturers = useMemo(() => {
@@ -79,18 +99,11 @@ function AuditInventoryPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [meds]);
 
-  // Filtered Medicines
+  // Filtered Medicines (supports exact Medicine ID + partial Name / Batch / Manufacturer search)
   const filteredMeds = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
+    const baseList = searchQuery.trim() ? filterSearchMedicines(meds, searchQuery) : meds;
 
-    return meds.filter((m) => {
-      // 1. Medicine Name / Batch / Manufacturer Search
-      if (q) {
-        const nameMatch = m.name.toLowerCase().includes(q);
-        const batchMatch = m.batch ? m.batch.toLowerCase().includes(q) : false;
-        const compMatch = m.company ? m.company.toLowerCase().includes(q) : false;
-        if (!nameMatch && !batchMatch && !compMatch) return false;
-      }
+    return baseList.filter((m) => {
 
       // 2. Manufacturer Filter
       if (manufacturerFilter !== "all") {
@@ -164,7 +177,7 @@ function AuditInventoryPage() {
 
         return {
           "Medicine Name": m.name,
-          "Pack": m.pack || "—",
+          "Pack": m.pack ?? "—",
           "Batch": m.batch || "—",
           "Expiry": m.expiry || "—",
           "MRP (Pack) (₹)": val.packMrp,
@@ -173,7 +186,7 @@ function AuditInventoryPage() {
           "Physical Verified Qty": "", // Empty column for manual physical verification
           "Difference": "", // Discrepancy column
           "Extra Qty": extraQty, // Numeric loose units outside packs
-          "Unit": pInfo.unitLabel, // Separate Unit column
+          "Unit": m.units?.trim() || "—", // Separate Unit column (never falls back to type)
           "Valuation (MRP) (₹)": val.retailValuation,
           "Purchase Valuation (₹)": val.purchaseValuation,
           "Manufacturer": m.company || "—",
@@ -244,13 +257,13 @@ function AuditInventoryPage() {
             <tr>
               <td style="text-align: center; color: #666;">${idx + 1}</td>
               <td style="font-weight: 600;">${m.name}</td>
-              <td style="font-family: monospace;">${m.pack || "—"}</td>
+              <td style="font-family: monospace;">${m.pack ?? "—"}</td>
               <td style="font-family: monospace;">${m.batch || "—"}</td>
               <td style="font-family: monospace;">${m.expiry || "—"}</td>
               <td style="text-align: right;">₹${mrp.toFixed(2)}</td>
               <td style="text-align: right; font-weight: bold; font-family: monospace;">${sysQty}</td>
               <td style="text-align: right; font-family: monospace;">${extraQty > 0 ? extraQty : "—"}</td>
-              <td>${pInfo.unitLabel}</td>
+              <td>${m.units?.trim() || "—"}</td>
               <td style="text-align: center; width: 65px; border: 1px solid #94a3b8; height: 18px;"></td>
               <td style="text-align: center; width: 55px; border: 1px solid #cbd5e1;"></td>
               <td style="width: 80px; border-bottom: 1px dashed #cbd5e1;"></td>
@@ -602,7 +615,7 @@ function AuditInventoryPage() {
                         )}
                       </TableCell>
                       {/* 2. Pack */}
-                      <TableCell className="font-mono text-xs">{m.pack || "—"}</TableCell>
+                      <TableCell className="font-mono text-xs">{m.pack ?? "—"}</TableCell>
                       {/* 3. Batch */}
                       <TableCell className="font-mono text-muted-foreground">
                         {m.batch || "—"}
@@ -639,7 +652,7 @@ function AuditInventoryPage() {
                         {extraQty > 0 ? extraQty : "—"}
                       </TableCell>
                       {/* 8. Unit */}
-                      <TableCell className="text-xs font-medium">{pInfo.unitLabel}</TableCell>
+                      <TableCell className="text-xs font-medium">{m.units?.trim() || "—"}</TableCell>
                       {/* 9. Amount (System Stock * Unit MRP) */}
                       <TableCell className="text-right font-semibold tabular-nums text-foreground">
                         ₹{val.retailValuation.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}

@@ -1,12 +1,16 @@
-import { createFileRoute, Outlet, redirect, useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { createFileRoute, Outlet, redirect, useNavigate, useRouterState } from "@tanstack/react-router";
+import { useEffect, useRef, useState } from "react";
 import { AppSidebar } from "@/components/app/AppSidebar";
 import { AppHeader } from "@/components/app/AppHeader";
 import { AppTitleBar } from "@/components/app/AppTitleBar";
 import { ChatHelpFab } from "@/components/app/ChatHelpFab";
+import { ScannedMedicineDialog } from "@/components/app/ScannedMedicineDialog";
 import { getUser, getOrRestoreSession } from "@/lib/auth";
-import { useFeatures, setActiveTenant } from "@/lib/tenant";
-import { reloadStore } from "@/lib/store";
+import { useFeatures, setActiveTenant, useTenant } from "@/lib/tenant";
+import { actions, reloadStore, type Medicine } from "@/lib/store";
+import { createKeyboardWedgeListener } from "@/lib/barcode-scanner";
+import { sb_lookupMedicinesByCode } from "@/lib/medicines-supabase";
+import { toast } from "sonner";
 
 export const Route = createFileRoute("/_app")({
   beforeLoad: async () => {
@@ -23,8 +27,27 @@ export const Route = createFileRoute("/_app")({
 function AppLayout() {
   const features = useFeatures();
   const navigate = useNavigate();
+  const tenant = useTenant();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
+  const tenantIdRef = useRef(tenant?.id);
+  tenantIdRef.current = tenant?.id;
+
+  useEffect(() => {
+    if (pathname && pathname !== "/live-order") {
+      try {
+        sessionStorage.setItem("rsp_live_order_return_to", pathname);
+      } catch {}
+      window.electronAPI?.liveOrder?.hide?.();
+    }
+  }, [pathname]);
+
   const [authChecked, setAuthChecked] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [globalScanOpen, setGlobalScanOpen] = useState(false);
+  const [globalScannedCode, setGlobalScannedCode] = useState("");
+  const [globalScannedMeds, setGlobalScannedMeds] = useState<Medicine[]>([]);
 
   useEffect(() => {
     let active = true;
@@ -115,6 +138,57 @@ function AppLayout() {
     return () => window.removeEventListener("keydown", handleGlobalShortcuts);
   }, [navigate]);
 
+  // Global physical keyboard-wedge barcode scanner listener across RSP MediBill
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    const scanner = createKeyboardWedgeListener(async (scannedCode) => {
+      // On Billing route (`/`), delegate directly to the Billing cart scan flow
+      if (pathnameRef.current === "/") {
+        window.dispatchEvent(
+          new CustomEvent("rsp:billing-barcode-scan", { detail: { code: scannedCode } }),
+        );
+        return;
+      }
+
+      const activeTenantId = tenantIdRef.current || getUser()?.tenantId || "";
+      toast.loading(`Looking up barcode ${scannedCode}...`, { id: "global-barcode-lookup" });
+
+      const result = await sb_lookupMedicinesByCode(activeTenantId, scannedCode);
+
+      if (result.status === "invalid_barcode") {
+        toast.error(`Invalid barcode: ${scannedCode}`, { id: "global-barcode-lookup" });
+        return;
+      }
+      if (result.status === "unauthorized") {
+        toast.error(result.error || "Unauthorized tenant access.", { id: "global-barcode-lookup" });
+        return;
+      }
+      if (result.status === "db_error") {
+        toast.error(`Database connection failed: ${result.error || "Unable to fetch medicine"}`, {
+          id: "global-barcode-lookup",
+        });
+        return;
+      }
+      if (result.status === "not_found" || result.medicines.length === 0) {
+        toast.error(`Medicine Not Found (${scannedCode})`, { id: "global-barcode-lookup" });
+        return;
+      }
+
+      toast.dismiss("global-barcode-lookup");
+      actions.mergeMedicines(result.medicines);
+      setGlobalScannedCode(result.code);
+      setGlobalScannedMeds(result.medicines);
+      setGlobalScanOpen(true);
+    });
+
+    window.addEventListener("keydown", scanner.handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", scanner.handleKeyDown);
+      scanner.reset();
+    };
+  }, [isAuthenticated]);
+
   // Loading splash while checking auth — prevents any flash of protected data
   if (!authChecked || !isAuthenticated) {
     return (
@@ -159,6 +233,20 @@ function AppLayout() {
       </div>
 
       {features.helpAssistant && <ChatHelpFab />}
+
+      <ScannedMedicineDialog
+        open={globalScanOpen}
+        onOpenChange={setGlobalScanOpen}
+        scannedCode={globalScannedCode}
+        medicines={globalScannedMeds}
+        onAddToBill={(med) => {
+          try {
+            sessionStorage.setItem("rsp_pending_bill_medicine_id", med.id);
+          } catch {}
+          setGlobalScanOpen(false);
+          navigate({ to: "/" });
+        }}
+      />
     </div>
   );
 }

@@ -68,7 +68,7 @@ export function generateInventoryPrintHTML(
         <td class="font-mono">${escapeHtml(m.hsn || "—")}</td>
         <td class="font-mono font-semibold">${escapeHtml(m.batch)}</td>
         <td class="font-mono">${escapeHtml(m.expiry || "—")}</td>
-        <td>${escapeHtml(m.pack || "—")}</td>
+        <td>${escapeHtml(m.pack !== undefined && m.pack !== null ? String(m.pack) : "—")}</td>
         <td class="text-right tabular-nums">${money(v.packPurchaseRate)}</td>
         <td class="text-right tabular-nums font-semibold">${money(v.packMrp)}</td>
         <td class="text-center tabular-nums font-bold ${v.stockUnits < 20 ? "text-danger" : ""}">${v.stockUnits}</td>

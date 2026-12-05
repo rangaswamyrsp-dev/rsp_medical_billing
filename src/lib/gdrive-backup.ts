@@ -397,37 +397,55 @@ export function validateBackupPayload(
 
 // ── Database Reset & Restore Operations ─────────────────────────────────────
 
+export type TenantResetResult = {
+  success: boolean;
+  tenant_id: string;
+  total_deleted: number;
+  deleted_counts: Record<string, number>;
+  storage_settings_restored: boolean;
+  storage_rules_reseeded: number;
+  shop_data_settings_restored: boolean;
+  reset_at: string;
+};
+
 /**
- * Permanently deletes all records belonging to `currentTenantId` from Supabase.
- * Respects foreign keys by deleting child tables first.
- * Never deletes other tenants, superadmin, or tables schema.
+ * Permanently and atomically deletes operational records belonging to `tenantId` via RPC.
+ * Strictly verifies tenant ID, forwards validated confirmation phrase,
+ * inspects RPC errors, and returns deleted row counts.
  */
 export async function executeTenantDatabaseReset(
-  tenantId: string
-): Promise<{ error: string | null }> {
-  if (!tenantId) return { error: "Tenant ID required" };
+  tenantId: string,
+  confirmation: string
+): Promise<{ error: string | null; result?: TenantResetResult }> {
+  const cleanId = (tenantId || "").trim();
+  const cleanConfirmation = (confirmation || "").trim();
+
+  if (!cleanId || cleanId === "T001") {
+    return { error: "Operation blocked: A valid, verified shop identity is required. Cannot reset using fallback ID." };
+  }
+  if (cleanConfirmation !== "DELETE") {
+    return { error: 'Confirmation phrase "DELETE" is required to execute reset.' };
+  }
 
   try {
-    // 1. Child tables first
-    await supabase.from("sale_items").delete().eq("tenant_id", tenantId);
-    await supabase.from("sales").delete().eq("tenant_id", tenantId);
-    await supabase.from("purchase_items").delete().eq("tenant_id", tenantId);
-    await supabase.from("purchases").delete().eq("tenant_id", tenantId);
-    await supabase.from("loan_transactions").delete().eq("tenant_id", tenantId);
-    await supabase.from("loans").delete().eq("tenant_id", tenantId);
+    const { data, error } = await supabase.rpc("fn_reset_tenant_operational_data", {
+      p_tenant_id: cleanId,
+      p_confirmation: cleanConfirmation,
+    });
 
-    // 2. Standalone tenant tables
-    await supabase.from("finance_entries").delete().eq("tenant_id", tenantId);
-    await supabase.from("salary_payments").delete().eq("tenant_id", tenantId);
-    await supabase.from("attendance").delete().eq("tenant_id", tenantId);
-    await supabase.from("customers").delete().eq("tenant_id", tenantId);
-    await supabase.from("suppliers").delete().eq("tenant_id", tenantId);
-    await supabase.from("medicines").delete().eq("tenant_id", tenantId);
-
-    // 3. Audit log for tenant
-    await supabase.from("audit_logs").delete().eq("tenant_id", tenantId);
-
-    return { error: null };
+    if (error) {
+      if (error.message?.includes("schema cache") || error.code === "PGRST202") {
+        return {
+          error:
+            "Reset RPC function (032_atomic_tenant_operational_data_reset.sql) is not yet applied on the database. Please apply the migration and reload schema.",
+        };
+      }
+      return { error: error.message };
+    }
+    if (!data || !data.success) {
+      return { error: data?.error || "Reset failed: Server returned an unconfirmed status" };
+    }
+    return { error: null, result: data as TenantResetResult };
   } catch (err: any) {
     return { error: err?.message ?? String(err) };
   }

@@ -26,7 +26,6 @@ import {
   FlaskConical,
   Scale,
   Search,
-  Inbox,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -51,7 +50,6 @@ export type AdminTabKey =
   | "audit"
   | "admin_settings"
   | "medicine_catalogue"
-  | "medicine_requests"
   | "medicine_search"
   | "company_master"
   | "medicine_types"
@@ -75,7 +73,6 @@ interface AdminSidebarProps {
     pendingDemos?: number;
     pendingWithdrawals?: number;
     pendingCommissions?: number;
-    pendingRequests?: number;
     notifications?: number;
   };
 }
@@ -152,7 +149,6 @@ export function AdminSidebar({
       group: "CATALOG & MASTER DATA",
       items: [
         { id: "medicine_catalogue" as AdminTabKey, label: "Medicine Catalogue", icon: Box },
-        { id: "medicine_requests" as AdminTabKey, label: "Medicine Requests", icon: Inbox, badge: counts.pendingRequests },
         { id: "medicine_search" as AdminTabKey, label: "Medicine Search Engine", icon: Search },
         { id: "company_master" as AdminTabKey, label: "Company Master", icon: Factory },
         { id: "medicine_types" as AdminTabKey, label: "Medicine Types", icon: FileText },

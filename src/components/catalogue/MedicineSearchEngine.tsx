@@ -238,11 +238,10 @@ export function MedicineSearchEngine({
                     <button
                       key={v.medicine_id}
                       onClick={() => setSelectedMedicine(v)}
-                      className={`text-xs px-3 py-1.5 rounded-lg border font-medium transition-all ${
-                        isCurrent
-                          ? "bg-blue-600 text-white border-blue-600 shadow-xs font-bold"
-                          : "bg-white text-slate-700 border-slate-300 hover:border-blue-400 hover:bg-blue-50/50"
-                      }`}
+                      className={`text-xs px-3 py-1.5 rounded-lg border font-medium transition-all ${isCurrent
+                        ? "bg-blue-600 text-white border-blue-600 shadow-xs font-bold"
+                        : "bg-white text-slate-700 border-slate-300 hover:border-blue-400 hover:bg-blue-50/50"
+                        }`}
                     >
                       {v.strength || "Standard"} · {v.dosage_form || v.types || "Form"} ({v.pack_size || "Pack"} {v.pack_unit || ""})
                     </button>
@@ -266,11 +265,10 @@ export function MedicineSearchEngine({
                   </span>
                   {selectedMedicine.ethical_generic_classification && (
                     <Badge
-                      className={`text-[11px] font-semibold ${
-                        selectedMedicine.ethical_generic_classification.toLowerCase().includes("generic")
-                          ? "bg-amber-100 text-amber-800 hover:bg-amber-100"
-                          : "bg-emerald-100 text-emerald-800 hover:bg-emerald-100"
-                      }`}
+                      className={`text-[11px] font-semibold ${selectedMedicine.ethical_generic_classification.toLowerCase().includes("generic")
+                        ? "bg-amber-100 text-amber-800 hover:bg-amber-100"
+                        : "bg-emerald-100 text-emerald-800 hover:bg-emerald-100"
+                        }`}
                     >
                       {selectedMedicine.ethical_generic_classification}
                     </Badge>

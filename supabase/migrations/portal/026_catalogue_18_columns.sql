@@ -311,3 +311,4 @@ REVOKE ALL ON FUNCTION public.fn_get_catalogue_filter_options() FROM PUBLIC, ano
 GRANT EXECUTE ON FUNCTION public.fn_get_catalogue_filter_options() TO authenticated, service_role;
 
 COMMIT;
+
